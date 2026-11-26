@@ -183,7 +183,7 @@ def load_model_config(config_path, use_rt60_condition=False):
 
 # ---------- Clarity term ----------
 # Settings of the clarity loss term that the config may leave out; 'weight' has no default
-C50_LOSS_DEFAULTS = {'min_snr_gamma': 5.0, 'eps': 1e-10}
+C50_LOSS_DEFAULTS = {'min_snr_gamma': 5.0, 'snr_power': 1.0, 'eps': 1e-10}
 
 
 def resolve_c50_loss(c50_loss):
@@ -210,8 +210,8 @@ def resolve_c50_loss(c50_loss):
 # ---------- Decay-curve term ----------
 # Settings of the decay-curve loss term that the config may leave out, per error form.
 EDC_LOSS_DEFAULTS = {
-    'db':     {'weight': 1.58e-4, 'floor_db': 30.0, 'min_snr_gamma': 5.0, 'min_post_peak_ms': 250.0, 'energy_floor': 1e-20},
-    'linear': {'weight': 3.28, 'min_snr_gamma': 5.0, 'min_post_peak_ms': 250.0, 'energy_floor': 1e-20},
+    'db':     {'weight': 1.58e-4, 'floor_db': 30.0, 'min_snr_gamma': 5.0, 'snr_power': 1.0, 'min_post_peak_ms': 250.0, 'energy_floor': 1e-20},
+    'linear': {'weight': 3.28, 'min_snr_gamma': 5.0, 'snr_power': 1.0, 'min_post_peak_ms': 250.0, 'energy_floor': 1e-20},
 }
 
 

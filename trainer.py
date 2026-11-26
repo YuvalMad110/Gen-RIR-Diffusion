@@ -259,13 +259,15 @@ class DiffusionTrainer():
 
         return predicted, reference, alphas
 
-    def _timestep_weight(self, alphas, min_snr_gamma, keep):
-        """min(SNR(t), min_snr_gamma) over the kept samples.
+    def _timestep_weight(self, alphas, min_snr_gamma, snr_power, keep):
+        """The acoustic terms' per-sample weight from its timestep:
 
-        This is the factor that gives a quantity read off the clean signal the balance across
-        timesteps that the noise loss has by construction.
+            w(t) = min(SNR(t), min_snr_gamma) ^ snr_power,    SNR(t) = a_t / (1 - a_t)
+
+        A higher timestep has a lower SNR and so a lower weight.
+        snr_power flattens that decline: 1.0 is the full SNR, below it the high timesteps keep more of their weight.
         """
-        return (alphas / (1 - alphas)).clamp(max=min_snr_gamma)[keep]
+        return (alphas / (1 - alphas)).clamp(max=min_snr_gamma).pow(snr_power)[keep]
 
     def _c50_term(self, noise_pred, noisy_rirs, timesteps, batch):
         """Mean absolute clarity error between the predicted and the reference RIR, in dB.
@@ -290,7 +292,7 @@ class DiffusionTrainer():
         if not bool(keep.any()):
             return noise_pred.new_zeros(())
 
-        weight = self._timestep_weight(alphas, self.c50_loss['min_snr_gamma'], keep)
+        weight = self._timestep_weight(alphas, self.c50_loss['min_snr_gamma'], self.c50_loss['snr_power'], keep)
         error  = (predicted_c50 - reference_c50).abs()[keep]
         return (weight * error).sum() / weight.sum()
 
@@ -320,7 +322,7 @@ class DiffusionTrainer():
         if not bool(keep.any()):
             return noise_pred.new_zeros(())
 
-        weight = self._timestep_weight(alphas, self.edc_loss['min_snr_gamma'], keep)
+        weight = self._timestep_weight(alphas, self.edc_loss['min_snr_gamma'], self.edc_loss['snr_power'], keep)
         return (weight * error[keep]).sum() / weight.sum()
 
     def _noise_loss(self, noise_pred, noise, batch):

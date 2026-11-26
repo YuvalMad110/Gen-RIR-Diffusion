@@ -97,6 +97,7 @@
   "c50_loss": {
     "weight": 2.37e-4,
     "min_snr_gamma": 20.0,
+    "snr_power": 1.0,
     "eps": 1e-10
   },
   "_c50_loss": ["Adds weight * |C50(prediction) - C50(reference)| in dB, both measured on the un-scaled waveform with the estimator the",
@@ -104,9 +105,11 @@
                 "Tried at 5.93e-05 and 2.37e-04 and neither improved C50; the larger weight was the less harmful. Off in the golden.",
                 "weight: pick it from the ratio of gradient norms against the noise loss with debug/c50_weight_probe.py, never from the",
                 "    two loss values, which are in unrelated units.",
-                "min_snr_gamma: caps the per-sample weight min(SNR(t), gamma). The coded SNR assumes x_0 has standard deviation 1; at",
-                "    the spectrogram's 0.50 the true ratio is 4x smaller, so gamma 20 clamps where gamma 5 is meant to. Use 5 only when",
-                "    rir_gain already puts sigma at 1.",
+                "min_snr_gamma: caps the per-sample weight w(t) = min(SNR(t), gamma) ^ snr_power. The coded SNR assumes x_0 has standard",
+                "    deviation 1; at the spectrogram's 0.50 the true ratio is 4x smaller, so gamma 20 clamps where gamma 5 is meant to.",
+                "    Use 5 only when rir_gain already puts sigma at 1.",
+                "snr_power: flattens the weight's decline with t. 1.0 is the full SNR, which spends the term on the low timesteps because",
+                "    the SNR falls faster than the acoustic error grows. Below 1 the high timesteps keep more weight.",
                 "eps: added to both energies before the log, bounding the gradient where either approaches zero."],
 
   "_section_edc_loss": "Energy Decay Curve Loss Term — off when omitted or null",
@@ -115,6 +118,7 @@
     "weight": 1.58e-4,
     "floor_db": 30.0,
     "min_snr_gamma": 20.0,
+    "snr_power": 1.0,
     "min_post_peak_ms": 250.0,
     "energy_floor": 1e-20
   },
@@ -127,7 +131,7 @@
                 "    Measure it with debug/edc_weight_probe.py.",
                 "floor_db: clamps both curves this far below their start, ending each sample's comparison where its decay has run that",
                 "    far and bounding the logarithm's gradient. 30 dB reaches half the rt60.",
-                "min_snr_gamma: as in c50_loss.",
+                "min_snr_gamma, snr_power: as in c50_loss. Changing either changes the gradient ratio, so re-measure the weight with it.",
                 "min_post_peak_ms: the shortest shared post-peak window a sample may be measured over; shorter pairs sit out of the term.",
                 "energy_floor: the window energy below which a sample carries no curve to compare, and the lower bound on the energy",
                 "    each curve is normalised by."],

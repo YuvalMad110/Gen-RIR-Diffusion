@@ -307,6 +307,7 @@ def main():
     parser.add_argument('--workers', type=int, default=10)
     parser.add_argument('--floor-db', type=float, default=30.0, help="'db' form only")
     parser.add_argument('--min-snr-gamma', type=float, default=5.0)
+    parser.add_argument('--snr-power', type=float, default=1.0, help='exponent on the clamped SNR; below 1 the high timesteps keep more weight')
     parser.add_argument('--min-post-peak-ms', type=float, default=250.0)
     parser.add_argument('--energy-floor', type=float, default=1e-20)
     parser.add_argument('--seed', type=int, default=42)
@@ -329,7 +330,7 @@ def main():
     # ---------- Measure ----------
     from diffusers import DDPMScheduler
     scheduler = DDPMScheduler(num_train_timesteps=run_config['model_config']['n_timesteps'])
-    settings  = {'form': args.form, 'weight': 1.0, 'min_snr_gamma': args.min_snr_gamma,
+    settings  = {'form': args.form, 'weight': 1.0, 'min_snr_gamma': args.min_snr_gamma, 'snr_power': args.snr_power,
                  'min_post_peak_ms': args.min_post_peak_ms, 'energy_floor': args.energy_floor}
     if args.form == 'db':
         settings['floor_db'] = args.floor_db
@@ -345,7 +346,8 @@ def main():
     # ---------- Render ----------
     text = report(results, args.run, batch_size, edc_loss)
     print('\n' + text)
-    path = Path(args.run) / f'edc_weight_probe_{args.form}.txt'
+    suffix = '' if args.snr_power == 1.0 else f'_p{args.snr_power:g}'
+    path   = Path(args.run) / f'edc_weight_probe_{args.form}{suffix}.txt'
     path.write_text(text + '\n')
     print(f'\nwritten to {path}')
 
