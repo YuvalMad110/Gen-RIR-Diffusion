@@ -418,7 +418,7 @@ class RIRDiffusionModel(torch.nn.Module):
         return self.model(x, t, cond_encoded)
     
     @torch.no_grad()
-    def generate(self, cond: torch.Tensor, shape: torch.Size, images=None,
+    def generate(self, cond: torch.Tensor, shape: torch.Size, clip_sample: bool, images=None,
                  num_inference_steps: int = None, guidance_scale: float = 1.0,
                  use_ddim: bool = False, verbose: bool = True):
         """
@@ -427,6 +427,7 @@ class RIRDiffusionModel(torch.nn.Module):
         Args:
             cond:                Tensor [input_cond_dim] or [B, input_cond_dim]
             shape:               Shape of the output tensor
+            clip_sample:         Clip the predicted signal to ±1 at every step
             images:              Image batch [B, N_img, 3, H, W], or None.
                                  Required when the model has an image_encoder.
             num_inference_steps: Reverse diffusion steps (< n_timesteps forces DDIM)
@@ -468,9 +469,9 @@ class RIRDiffusionModel(torch.nn.Module):
 
         # Set up inference scheduler
         if use_ddim:
-            inference_scheduler = DDIMScheduler(num_train_timesteps=self.n_timesteps)
+            inference_scheduler = DDIMScheduler(num_train_timesteps=self.n_timesteps, clip_sample=clip_sample)
         else:
-            inference_scheduler = DDPMScheduler(num_train_timesteps=self.n_timesteps)
+            inference_scheduler = DDPMScheduler(num_train_timesteps=self.n_timesteps, clip_sample=clip_sample)
         inference_scheduler.set_timesteps(num_inference_steps)
 
         for t in tqdm(inference_scheduler.timesteps, desc="Generating", disable=not verbose):

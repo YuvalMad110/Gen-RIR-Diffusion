@@ -198,10 +198,11 @@ def build_tasks(generations: dict, references: dict, limit=None) -> tuple:
 def build_header_fields(generation_config: dict, tag: str, speech_path: str) -> dict:
     """The summary's header, in the order it is printed, with 'Model' first."""
     c = generation_config
+    clip = {True: 'on', False: 'off'}.get(c.get('clip_sample'), 'not recorded')
     return {'Model': Path(c['run_dir']).name,
             'Generations': tag,
             'Sampler': f"{c['sampler']}, {c['num_inference_steps']} steps, "
-                       f"guidance {c['guidance_scale']}, seed {c['seed']}",
+                       f"guidance {c['guidance_scale']}, seed {c['seed']}, clip {clip}",
             'Un-scaling': c['unscaling'],
             'Split': c['split_id'],
             'LSD signal': f'speech convolved — {Path(speech_path).name}'}

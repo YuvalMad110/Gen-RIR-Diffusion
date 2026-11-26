@@ -104,7 +104,7 @@ def sample_conditions(n_samples, seed=None):
 # Diffusion Model RIR Generation
 # =============================================================================
 
-def generate_diffusion_rirs_batch(model, conditions, device, data_info, num_inference_steps, guidance_scale):
+def generate_diffusion_rirs_batch(model, conditions, device, data_info, num_inference_steps, guidance_scale, clip_sample):
     """Generate RIRs using the diffusion model.
 
     Args:
@@ -114,6 +114,7 @@ def generate_diffusion_rirs_batch(model, conditions, device, data_info, num_infe
         data_info: Data info dict from model checkpoint
         num_inference_steps: Number of denoising steps
         guidance_scale: CFG guidance scale
+        clip_sample: Clip the predicted signal to ±1 at every step
 
     Returns:
         rirs: List of RIR waveforms
@@ -139,6 +140,7 @@ def generate_diffusion_rirs_batch(model, conditions, device, data_info, num_infe
             shape=shape,
             num_inference_steps=num_inference_steps,
             guidance_scale=guidance_scale,
+            clip_sample=clip_sample,
             verbose=True
         )
 
@@ -209,6 +211,7 @@ def parse_args():
     parser.add_argument("--n_samples", type=int, default=100, help="Number of samples to evaluate")
     parser.add_argument("--guidance_scale", type=float, default=2.0, help="CFG scale (1.0=no guidance)")
     parser.add_argument("--num_inference_steps", type=int, default=50, help="Denoising steps (None=use training timesteps)")
+    parser.add_argument("--clip_sample", action=argparse.BooleanOptionalAction, default=False, help="Clip the predicted signal to ±1 at every step")
     parser.add_argument("--octave_bands", type=float, nargs='+', default=[125, 250, 500, 1000, 2000, 4000], help="Octave bands")
     parser.add_argument("--save_path", type=str, default=None, help="Output directory")
     parser.add_argument("--device", type=str, default=None, help="Device (cuda/cpu)")
@@ -264,7 +267,7 @@ def main():
     print("\nGenerating RIRs with diffusion model...")
     diffusion_rirs = generate_diffusion_rirs_batch(
         model, conditions, device, data_info,
-        args.num_inference_steps, args.guidance_scale
+        args.num_inference_steps, args.guidance_scale, args.clip_sample
     )
 
     # ---------- Undo RIR scaling if model was trained with it ----------

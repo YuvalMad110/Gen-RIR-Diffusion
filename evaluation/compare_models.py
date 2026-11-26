@@ -131,6 +131,7 @@ def run_inference_for_pair(
             cond=conditions, shape=shape,
             num_inference_steps=args.num_inference_steps,
             guidance_scale=args.guidance_scale,
+            clip_sample=args.clip_sample,
             verbose=False,
             use_ddim=args.use_ddim,
             images=images,
@@ -500,6 +501,8 @@ def parse_args():
                         help="DDIM denoising steps")
     parser.add_argument("--use_ddim", action="store_true",
                         help="Use DDIM sampling (required for fast inference)")
+    parser.add_argument("--clip_sample", action=argparse.BooleanOptionalAction, default=False,
+                        help="Clip the predicted signal to ±1 at every step")
     parser.add_argument("--device", type=str, default=None,
                         help="Device override (e.g. 'cuda:0', 'cpu')")
     parser.add_argument("--octave_bands", type=float, nargs='+',

@@ -30,10 +30,11 @@ python3 evaluation/full_model_eval.py --model_dir outputs/finished/<run_name>
 CUDA_VISIBLE_DEVICES=0 python3 evaluation/full_model_eval.py \
     --model_dir outputs/finished/May17_13-36-25_dsief07
 
-# Guidance sweep
+# Guidance sweep: generate one set per scale, then score and rank them
+CUDA_VISIBLE_DEVICES=0 python3 evaluation/pre_generate.py \
+    --run-dir Nov17_19-08-10_dsief08 --guidance-scale 1 1.5 2 3 4 --batch-size 108
 CUDA_VISIBLE_DEVICES=0 python3 evaluation/guidance_sweep.py \
-    --model_dir outputs/finished/May17_13-36-25_dsief07 \
-    --guidance_min 1.0 --guidance_max 6.0 --guidance_step 0.5
+    --model_dir Nov17_19-08-10_dsief08 --scales 1 1.5 2 3 4 --batch_size 108
 
 # Dereverberation probe
 CUDA_VISIBLE_DEVICES=0 python3 evaluation/dereverb_eval.py \
@@ -75,15 +76,28 @@ python3 evaluation/full_model_eval_legacy.py \
 
 ### `guidance_sweep.py`
 
+Scores the sets `pre_generate.py` stored under `<model_dir>/generations/`. A set is used when its `generation_config.json`
+matches the sweep in every setting that decides the waveforms, apart from the guidance scale; folder names are ignored.
+
+| | all scales stored | some missing | some missing, `--enable_generation` |
+|---|---|---|---|
+| full split | scores the stored sets | stops, prints the `pre_generate.py` call | generates the missing scales |
+| `--nSamples` | scores a subset of the stored sets | stops, prints the `pre_generate.py` call | generates every scale on the subset |
+
 **Inputs:**
 - `--model_dir` — run output directory
+- `--scales` — list of scales; overrides `--guidance_min/max/step`
 - `--guidance_min/max/step` — scale range (default: 1.0–8.0, step 0.5)
+- `--num_inference_steps` (default: 200), `--use_ddim`, `--seed` (default: 42), `--clip-sample` / `--no-clip-sample` (default: off),
+  `--batch_size` (default: 16) — must equal the stored sets' settings
+- `--enable_generation` — generate scales that have no stored set; their waveforms are not saved
+- `--nSamples` — random subset of the test split, drawn across all its rooms (default: all)
 - `--sweep_metrics` — metrics to rank (default: t60_perc c50 drr lsd)
 - `--vis_metric` — metric for sample selection (default: t60_perc)
 - `--n_top_scales` — number of top scales to plot (default: 3)
 
-**Outputs** (inside `<model_dir>/guidance_sweep_<timestamp>/`):
-- `sweep_summary.txt` — ranking tables for both methods
+**Outputs** (inside `<model_dir>/evaluation/guidance_sweep_<timestamp>/`):
+- `sweep_summary.txt` — ranking tables for both methods, the settings shared by every scale, and the set each scale came from
 - `sweep_rankings.csv`, `sweep_all_metrics.csv`
 - `sweep_samples.png` — waveform + EDC grid for representative samples
 

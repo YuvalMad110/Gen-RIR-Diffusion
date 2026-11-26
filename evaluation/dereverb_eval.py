@@ -232,7 +232,7 @@ def compute_metrics(clean: np.ndarray, reverb: np.ndarray, dereverb: np.ndarray)
 # =============================================================================
 
 def generate_rir_batch(model, conditions: torch.Tensor, data_info: dict, device: torch.device,
-                       guidance_scale: float, use_ddim: bool, num_inference_steps: int,
+                       guidance_scale: float, use_ddim: bool, num_inference_steps: int, clip_sample: bool,
                        images=None) -> list:
     """Generate a batch of RIR waveforms conditioned on room/position metadata.
 
@@ -249,8 +249,8 @@ def generate_rir_batch(model, conditions: torch.Tensor, data_info: dict, device:
     shape      = (batch_size, model.config['in_channels'], *model.sample_size)
 
     generated = model.generate(cond=conditions, shape=shape, num_inference_steps=num_inference_steps,
-                               guidance_scale=guidance_scale, verbose=False, use_ddim=use_ddim,
-                               images=images)
+                               guidance_scale=guidance_scale, clip_sample=clip_sample, verbose=False,
+                               use_ddim=use_ddim, images=images)
 
     if torch.is_tensor(generated):
         generated = generated.cpu().numpy()
@@ -267,7 +267,7 @@ def generate_rir_batch(model, conditions: torch.Tensor, data_info: dict, device:
 # SECTION 6 — Main evaluation loop
 # =============================================================================
 
-def run_evaluation(model, data_info: dict, dereverb_model: DereverbModel, test_dataloader, speech_files: list, device: torch.device, guidance_scale: float, use_ddim: bool, num_inference_steps: int, rng: np.random.Generator) -> tuple:
+def run_evaluation(model, data_info: dict, dereverb_model: DereverbModel, test_dataloader, speech_files: list, device: torch.device, guidance_scale: float, use_ddim: bool, num_inference_steps: int, clip_sample: bool, rng: np.random.Generator) -> tuple:
     """
     Iterate over all batches in the GTU test set.
 
@@ -312,7 +312,7 @@ def run_evaluation(model, data_info: dict, dereverb_model: DereverbModel, test_d
 
         # --- Generate RIRs conditioned on the same metadata as the real ones ----
         gen_waves_native = generate_rir_batch(model, conditions, data_info, device,
-                                              guidance_scale, use_ddim, num_inference_steps,
+                                              guidance_scale, use_ddim, num_inference_steps, clip_sample,
                                               images=images)
 
         # --- Un-scale generated RIRs if amplitude scaling was used in training --
@@ -460,7 +460,8 @@ def _save_tables(real_agg: dict, gen_agg: dict, args, n_samples: int, save_path:
               f"  dereverb_model   : {args.dereverb_model}",
               f"  guidance_scale   : {args.guidance_scale}",
               f"  steps            : {args.num_inference_steps}",
-              f"  ddim             : {args.use_ddim}"]
+              f"  ddim             : {args.use_ddim}",
+              f"  clip_sample      : {args.clip_sample}"]
 
     out_file = save_path / "dereverb_eval_results.txt"
     out_file.write_text("\n".join(lines))
@@ -567,6 +568,7 @@ def parse_args():
     parser.add_argument("--guidance_scale", type=float, default=2.5, help="CFG guidance scale for the diffusion model (1.0 = no guidance)")
     parser.add_argument("--num_inference_steps", type=int, default=50, help="Number of denoising steps")
     parser.add_argument("--use_ddim", action="store_true", help="Use DDIM sampler (faster than DDPM, same quality)")
+    parser.add_argument("--clip_sample", action=argparse.BooleanOptionalAction, default=False, help="Clip the predicted signal to ±1 at every step")
     parser.add_argument("--batch_size", type=int, default=128, help="Batch size for RIR generation (larger = faster but more GPU memory)")
 
     # -- Evaluation settings --------------------------------------------------
@@ -647,10 +649,10 @@ def main():
     print("\n── Running evaluation ──────────────────────────────────────────────────")
     print(
         f"  guidance_scale={args.guidance_scale}  |  steps={args.num_inference_steps}"
-        f"  |  ddim={args.use_ddim}  |  batch={args.batch_size}"
+        f"  |  ddim={args.use_ddim}  |  clip={args.clip_sample}  |  batch={args.batch_size}"
     )
 
-    all_real, all_gen, samples = run_evaluation(model, data_info, dereverb_model, test_dataloader, speech_files, device, args.guidance_scale, args.use_ddim, args.num_inference_steps, rng)
+    all_real, all_gen, samples = run_evaluation(model, data_info, dereverb_model, test_dataloader, speech_files, device, args.guidance_scale, args.use_ddim, args.num_inference_steps, args.clip_sample, rng)
 
     if not all_real:
         print("\nNo valid samples were processed. Check data paths and signal lengths.")

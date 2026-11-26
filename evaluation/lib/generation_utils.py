@@ -24,9 +24,8 @@ CONFIG_NAME = 'generation_config.json'
 
 # The settings that decide the waveforms. A set already on disk is reused only when all of these
 # agree, so anything that would generate differently is caught instead of silently reused.
-SETTINGS_KEYS = ('split_id', 'sampler', 'num_inference_steps', 'guidance_scale', 'seed',
-                 'batch_size', 'limit', 'unscaling', 'sr_target', 'checkpoint_size_bytes',
-                 'checkpoint_modified')
+SETTINGS_KEYS = ('split_id', 'sampler', 'num_inference_steps', 'guidance_scale', 'seed', 'clip_sample',
+                  'batch_size', 'limit', 'unscaling', 'sr_target', 'checkpoint_size_bytes', 'checkpoint_modified')
 
 
 # =============================================================================
@@ -47,13 +46,16 @@ def effective_sampler(use_ddim: bool, num_inference_steps: int, n_timesteps: int
 
 
 def generation_tag(sampler: str, num_inference_steps: int, guidance_scale: float,
-                   seed: int, limit=None) -> str:
+                   seed: int, clip_sample: bool, limit=None) -> str:
     """
     Directory name for one set of sampler settings, e.g. 'ddim50_g2_s42'.
 
-    A limited run carries '_n<limit>', so a partial set cannot be mistaken for a full one.
+    Sampling with the ±1 clip carries '_clip'. A limited run carries '_n<limit>', so a partial
+    set cannot be mistaken for a full one.
     """
     tag = f'{sampler}{num_inference_steps}_g{guidance_scale:g}_s{seed}'
+    if clip_sample:
+        tag = f'{tag}_clip'
     return f'{tag}_n{limit}' if limit else tag
 
 
@@ -65,6 +67,29 @@ def generation_dir(run_dir, tag: str) -> Path:
 # =============================================================================
 # Reusing what is already there
 # =============================================================================
+
+def differing_settings(config: dict, settings: dict) -> list:
+    """The SETTINGS_KEYS on which a stored set's config and the given settings disagree."""
+    return [k for k in SETTINGS_KEYS if config.get(k) != settings.get(k)]
+
+
+def list_sets(run_dir) -> list:
+    """
+    Every complete generation set of a run, whatever its directory is called.
+
+    Returns:
+        A list of (set directory, its config), in directory-name order.
+    """
+    root = Path(run_dir) / 'generations'
+    sets = []
+    for path in sorted(root.iterdir()) if root.exists() else []:
+        # A dot-directory is a set still being written
+        if path.name.startswith('.') or not (path / STORE_NAME).exists() or not (path / CONFIG_NAME).exists():
+            continue
+        with open(path / CONFIG_NAME) as f:
+            sets.append((path, json.load(f)))
+    return sets
+
 
 def inspect_existing(target_dir: Path, settings: dict) -> tuple:
     """
@@ -91,7 +116,7 @@ def inspect_existing(target_dir: Path, settings: dict) -> tuple:
     with open(config) as f:
         found = json.load(f)
     differing = [f'{k}: {found.get(k)!r} on disk against {settings.get(k)!r} now'
-                 for k in SETTINGS_KEYS if found.get(k) != settings.get(k)]
+                 for k in differing_settings(found, settings)]
     if differing:
         return 'differs', '; '.join(differing)
     return 'match', f"{found.get('n_samples', '?')} samples generated {found.get('created', '?')}"
