@@ -106,7 +106,8 @@ def build_train_dataloader(run_config: dict, batch_size: int, workers: int, frac
 
     collate_fn = scale_collate_fn(
         sr=a['sr_target'], db_cutoff=a['db_cutoff'], scale_rir_flag=a['scale_rir'],
-        apply_zero_tail=a['apply_zero_tail'], use_rt60=a['use_rt60_condition'])
+        scale_exponent=a.get('scale_exponent', 1.0), apply_zero_tail=a['apply_zero_tail'],
+        use_rt60=a['use_rt60_condition'])
 
     measured = stratify_by_rt60(train_dataset, fraction)
     loader = DataLoader(measured, batch_size=batch_size, shuffle=True, num_workers=workers,
@@ -133,7 +134,7 @@ def build_term_source(run_config: dict, scheduler, edc_loss: dict):
     a = run_config['args']
     source = types.SimpleNamespace(
         noise_scheduler=scheduler, n_fft=a['n_fft'], hop_length=a['hop_length'],
-        sr=a['sr_target'], scale_rir=a['scale_rir'], edc_loss=edc_loss,
+        sr=a['sr_target'], scale_rir=a['scale_rir'], scale_exponent=a.get('scale_exponent', 1.0), edc_loss=edc_loss,
         loss_weighting=run_config['model_config'].get('loss_weighting'),
         rir_domain=run_config['model_config']['rir_domain'],
         rir_gain=run_config['model_config']['rir_gain'])
