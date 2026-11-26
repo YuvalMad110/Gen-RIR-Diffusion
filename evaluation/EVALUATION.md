@@ -14,6 +14,7 @@ python3 evaluation/full_model_eval.py --model_dir outputs/finished/<run_name>
 |---|---|---|
 | `full_model_eval.py` | GTU + SoundSpaces | Core acoustic metrics (T60, DRR, EDT, C50, LSD, EDC) on the test split; histograms and representative sample plots |
 | `guidance_sweep.py` | GTU + SoundSpaces | Sweep CFG guidance scale, rank scales by metric; visualises top scales |
+| `offset_eval.py` | SoundSpaces | Measure each generated RIR's constant offset in the model domain, rescore with it removed, compare against the stored scores; report and figures |
 | `dereverb_eval.py` | GTU + SoundSpaces | Dereverberation probe (PESQ / STOI / SI-SDR) — checks whether generated RIRs behave like real ones when fed to a dereverberation model |
 | `synthetic_eval.py` | GTU only | Generates RIRs from randomly sampled conditions within GTU room-geometry ranges; used as an unconditional quality probe |
 | `full_model_eval_legacy.py` | GTU only | Legacy version of `full_model_eval.py` for old checkpoints that lack `run_config.json` |
@@ -100,6 +101,25 @@ matches the sweep in every setting that decides the waveforms, apart from the gu
 - `sweep_summary.txt` — ranking tables for both methods, the settings shared by every scale, and the set each scale came from
 - `sweep_rankings.csv`, `sweep_all_metrics.csv`
 - `sweep_samples.png` — waveform + EDC grid for representative samples
+
+---
+
+### `offset_eval.py`
+
+Offset of an RIR: the mean of `generated × exp(a·k·t) × rir_gain` over the model's window, i.e. of the signal the model
+produced before un-scaling. Needs a full `run_evaluation.py` evaluation of each set; changes nothing in the set or its evaluation.
+
+**Inputs:**
+- `--run-dir` — run directory or bare name under `outputs/finished/`
+- `--tag` — one or more generation sets, evaluated one after the other
+- `--workers` — scoring processes (default: 8)
+- `--limit` — first N pairs only, for a quick check; output folder gets `_n<N>`
+
+**Outputs** (inside `<run_dir>/evaluation/offset_eval_<tag>/`, `_v2`, `_v3` on a rerun):
+- `report.txt` — offset definition; offsets of generated and reference RIRs; stored against offset-removed scores; errors by
+  offset quartile; figure legend
+- `offset_by_size.png` — smallest, median and largest offsets
+- `offset_by_{t60,c50,lsd}_change.png` — most improved, median and most worsened after removal
 
 ---
 
