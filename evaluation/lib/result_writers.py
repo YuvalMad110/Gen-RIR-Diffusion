@@ -65,7 +65,7 @@ def _score_one(task: tuple) -> dict:
 
 
 def score_rows(tasks: list, identities: list, sr: int, dry_signal, octave_bands, t60_fit_range,
-               workers: int = 1) -> list:
+               workers: int = 1, desc: str = 'Scoring') -> list:
     """
     Score every prepared pair and return the per-pair rows, in the order they were given.
 
@@ -82,6 +82,7 @@ def score_rows(tasks: list, identities: list, sr: int, dry_signal, octave_bands,
         octave_bands:  centre frequencies for the per-band T60
         t60_fit_range: dB window the T60 is fitted over
         workers:       processes scoring in parallel; 1 scores in this process
+        desc:          label of the progress bar
 
     Returns:
         A list of flat dicts, one per pair, each identity merged ahead of its metrics.
@@ -95,10 +96,10 @@ def score_rows(tasks: list, identities: list, sr: int, dry_signal, octave_bands,
         with Pool(workers, initializer=_init_worker,
                   initargs=(sr, dry_signal, t60_fit_range, octave_bands)) as pool:
             scored = list(tqdm(pool.imap(_score_one, tasks, chunksize=8),
-                               desc='Scoring', total=len(tasks)))
+                               desc=desc, total=len(tasks)))
     else:
         _init_worker(sr, dry_signal, t60_fit_range, octave_bands)
-        scored = [_score_one(task) for task in tqdm(tasks, desc='Scoring', total=len(tasks))]
+        scored = [_score_one(task) for task in tqdm(tasks, desc=desc, total=len(tasks))]
 
     elapsed = time.time() - started
     print(f'  scored {len(tasks):,} pairs in {elapsed / 60:.1f} min '

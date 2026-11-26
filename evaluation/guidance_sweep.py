@@ -6,6 +6,7 @@ classifier-free guidance scales and compare results per-RIR.
 Scores the generation sets pre_generate.py stored for the run. A set is used only when every
 setting that decides its waveforms, apart from the guidance scale, is the sweep's own. A scale
 with no such set stops the sweep, unless --enable_generation is given to generate it here.
+On a --nSamples subset, one missing scale means generating them all (if --enable_generation is given), so every scale shares its noise.
 
 Produces two comparison tables:
   1. Average Score (+rank): mean metric value per scale, ranked.
@@ -502,9 +503,10 @@ def format_summary(scales, metric_keys, avg_score_table, avg_rank_table, n_sampl
     lines.append("TABLE 2: Average Rank per Scale (per-RIR ranking, then averaged)")
     lines.append("-" * 80)
 
+    # The cells are average ranks, so the metric's unit is dropped from its name
     header = f"{'Scale':>6s}"
     for key in metric_keys:
-        name = RANKING_METRICS[key][0]
+        name = RANKING_METRICS[key][0].split(' (')[0]
         header += f" | {name:>18s}"
     lines.append(header)
     lines.append("-" * len(header))
@@ -743,10 +745,11 @@ def main():
     rows = test_dataset.indices if isinstance(test_dataset, torch.utils.data.Subset) else range(len(test_dataset))
     scored_ids = sorted(str(store['sample_id'][row]) for row in rows)
     results = {}
-    for scale in scales:
+    for i, scale in enumerate(scales, start=1):
         tasks, identities = build_tasks_by_id(generated[scale], store, store_index, scored_ids)
         results[scale] = score_rows(tasks, identities, sr, dry_signal, args.octave_bands,
-                                    tuple(args.t60_fit_range), workers=args.workers)
+                                    tuple(args.t60_fit_range), workers=args.workers,
+                                    desc=f'Scoring guidance {scale:g} (set {i} of {len(scales)})')
 
     n_evaluated = len(scored_ids)
 

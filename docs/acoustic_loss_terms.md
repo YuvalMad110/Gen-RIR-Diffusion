@@ -110,7 +110,7 @@ offset and the share of the error that offset accounts for. It also reports the 
 ## Results
 
 Headline metrics on split `2a27d99b498d`, against the golden `Oct24_22-00-05_dsief08`. Every score here was
-sampled with the ±1 clip on; see "Sampling clip" in the experiment log.
+sampled with the ±1 clip on; see "Sampling clip" in [mp3d_failed_attempts.md](mp3d_failed_attempts.md).
 
 | run | term | T60 % fit | LSD (dB) | C50 MAE (dB) | DRR (dB) |
 |---|---|---|---|---|---|
@@ -133,7 +133,7 @@ Decomposed:
 | edc linear | −9.55 | 3.81 | −5.91 | 5.03 | 0.221 | 69.32 |
 
 C50 spread is 3.81–3.97 across every run including the golden. EDC distance falls 23–27% under the decay term.
-Crossings T60 falls ~11% under every term. The two γ 5 EDC runs trained 70 epochs against the others' 100.
+The two γ 5 EDC runs trained 70 epochs against the others' 100.
 
 Two runs trained from 2026-11-22, both at `snr_power` 0.7 and `s` = 0.30, 100 epochs, differing only in domain:
 `model_config_VisualCond_MP3D_waveform_edc_db.json` (γ 5, weight 1.2326e-04) against Nov17_19-08-10, and
