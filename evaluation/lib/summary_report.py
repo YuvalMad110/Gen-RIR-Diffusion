@@ -13,11 +13,13 @@ instead of having to be subtracted.
 
 import os
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from evaluation.lib.metrics_utils import LSD_LENGTHS
 
 WIDTH = 100
 MISSING = '—'
+TIMEZONE = ZoneInfo('Asia/Jerusalem')
 
 # The families printed as bias, MAE, RMSE, spread and percentage. A percentage of a dB-valued
 # quantity has no interpretation, so those are marked and print as a dash in that column.
@@ -81,7 +83,7 @@ def _header(fields: dict, n_scored: int, n_total=None) -> list:
     else:
         scored = f'{n_scored:,} of {n_total:,}'
     lines += [f'{"Samples:":<{pad}}{scored}',
-              f'{"Written:":<{pad}}{datetime.now():%Y-%m-%d %H:%M:%S}', '']
+              f'{"Written:":<{pad}}{datetime.now(TIMEZONE):%Y-%m-%d %H:%M:%S %Z}', '']
     return lines
 
 
