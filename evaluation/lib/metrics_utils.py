@@ -133,9 +133,7 @@ def score_pair(generated, reference, reference_metrics: dict, sr: int, dry_signa
     gen_bands = compute_t60_octave_bands(gen, sr, octave_bands, fit_range=t60_fit_range)
     ref_bands = compute_t60_octave_bands(ref, sr, octave_bands, fit_range=t60_fit_range)
     for fc in octave_bands:
-        g, r = gen_bands.get(fc, np.nan), ref_bands.get(fc, np.nan)
-        row[f't60_band_{int(fc)}_err'] = g - r if np.isfinite(g) and np.isfinite(r) else np.nan
-        row[f't60_band_{int(fc)}_abs'] = abs(row[f't60_band_{int(fc)}_err'])
+        row.update(_signed_errors(f't60_band_{int(fc)}', gen_bands.get(fc, np.nan), ref_bands.get(fc, np.nan)))
 
     # LSD at each length, plain and with the peaks aligned
     for variant in LSD_LENGTHS:

@@ -186,12 +186,13 @@ def _per_band(stats: dict, octave_bands, n_scored: int) -> list:
 
     lines = _section('T60 PER OCTAVE BAND') + ['']
     lines.append(f"{'band (Hz)':<12}" + ''.join(band_label(fc).rjust(10) for fc in octave_bands))
-    for label, key, which, signed in (('Bias (s)', '_err', 'mean', True),
-                                      ('MAE (s)', '_abs', 'mean', False),
-                                      ('RMSE (s)', '_err', 'rmse', False),
-                                      ('Std (s)', '_err', 'std', False)):
+    for label, key, which, signed, decimals in (('Bias (s)', '_err', 'mean', True, 4),
+                                                ('MAE (s)', '_abs', 'mean', False, 4),
+                                                ('RMSE (s)', '_err', 'rmse', False, 4),
+                                                ('Std (s)', '_err', 'std', False, 4),
+                                                ('Perc (%)', '_perc', 'mean', False, 2)):
         lines.append(f'{label:<12}' + ''.join(
-            _fmt(_stat(stats, f't60_band_{int(fc)}{key}', which), 10, 4, signed)
+            _fmt(_stat(stats, f't60_band_{int(fc)}{key}', which), 10, decimals, signed)
             for fc in octave_bands))
     lines.append(f'{"Fail":<12}' + ''.join(
         _fmt_count(_failed(stats, f't60_band_{int(fc)}_abs', n_scored), 10)

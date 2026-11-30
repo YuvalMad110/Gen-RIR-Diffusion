@@ -224,8 +224,9 @@ def format_scores(stored_stats: dict, removed_stats: dict, stored: list, removed
             ('C50 MAE (dB)', 'c50_abs', 'c50_abs', 3, 'error'), ('C50 bias (dB)', 'c50_err', None, 3, 'bias'),
             ('DRR MAE (dB)', 'drr_abs', 'drr_abs', 3, 'error'), ('DRR bias (dB)', 'drr_err', None, 3, 'bias'),
             ('LSD @min (dB)', 'lsd_min', 'lsd_min', 3, 'error')]
-    rows += [(f'T60 {int(fc)} Hz MAE (s)', f't60_band_{int(fc)}_abs', f't60_band_{int(fc)}_abs', 4, 'error')
-             for fc in DEFAULT_OCTAVE_BANDS]
+    rows += [row for fc in DEFAULT_OCTAVE_BANDS for row in
+             ((f'T60 {int(fc)} Hz MAE (s)', f't60_band_{int(fc)}_abs', f't60_band_{int(fc)}_abs', 4, 'error'),
+              (f'T60 {int(fc)} Hz %', f't60_band_{int(fc)}_perc', f't60_band_{int(fc)}_perc', 2, 'error'))]
 
     header = f"{'metric':<22}{'improvement':>14}{'stored':>12}{'offset removed':>18}{'pairs improved':>18}"
     lines = ['SCORES', '-' * len(header), header]
