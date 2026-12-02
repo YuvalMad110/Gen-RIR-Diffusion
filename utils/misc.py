@@ -5,7 +5,7 @@ import shutil
 import matplotlib.pyplot as plt
 import torch
 import yaml
-from datetime import datetime, timezone, timedelta
+from datetime import datetime
 from pathlib import Path
 import pytz
 import numpy as np
@@ -88,8 +88,7 @@ def save_checkpoint(state, is_best, filename='checkpoint.pth.tar'):
 def get_timestamped_logdir(subdir_name="runs"):
     """Generate a full log_dir path in main script's directory with Israel timezone timestamp."""
     hostname = socket.gethostname()
-    # Get timestamp in Israel timezone
-    timestamp = datetime.now(timezone(timedelta(hours=3))).strftime("%b%d_%H-%M-%S")
+    timestamp = get_israel_time("%b%d_%H-%M-%S")                # Asia/Jerusalem, daylight saving included
     # Path to the main script (not where it's called from)
     base_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     # Combine path
