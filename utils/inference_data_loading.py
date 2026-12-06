@@ -80,7 +80,8 @@ def data_params_from_run_config(run_config: Dict) -> Dict:
 
     Provides the same keys that legacy data_info dicts contained so that
     evaluation code works uniformly regardless of whether it loaded via
-    load_pretrained_model or load_model_and_data_info.
+    load_pretrained_model or load_model_and_data_info. rir_domain, rir_gain and the
+    scaling settings are not among them: conversion goes through DomainConverter.from_run_config.
     """
     a = run_config['args']
     return {
@@ -90,8 +91,6 @@ def data_params_from_run_config(run_config: Dict) -> Dict:
         'sample_max_sec':      a['sample_max_sec'],
         'nSamples':            a.get('nSamples'),
         'db_cutoff':           a.get('db_cutoff', -40.0),
-        'scale_rir':           a.get('scale_rir', False),
-        'scale_exponent':      a.get('scale_exponent', 1.0),
         'apply_zero_tail':     a.get('apply_zero_tail', False),
         'train_ratio':         a.get('train_ratio', 0.7),
         'eval_ratio':          a.get('eval_ratio', 0.15),
@@ -101,8 +100,6 @@ def data_params_from_run_config(run_config: Dict) -> Dict:
         'scene_dataset':       a['scene_dataset'],
         'use_rt60_condition':  a['use_rt60_condition'],
         't60_fit_range':       run_config['dataset_defaults']['t60_fit_range'],
-        'rir_domain':          run_config['model_config']['rir_domain'],
-        'rir_gain':            run_config['model_config']['rir_gain'],
     }
 
 
@@ -202,7 +199,6 @@ def build_test_dataloader(data_params: Dict, batch_size: int, workers: int,
     collate_fn = scale_collate_fn(
         sr=data_params['sr_target'],
         db_cutoff=data_params['db_cutoff'],
-        scale_rir_flag=False,
         apply_zero_tail=False,
         use_rt60=a['use_rt60_condition'],
     )

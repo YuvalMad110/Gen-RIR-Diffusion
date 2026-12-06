@@ -48,6 +48,7 @@ from evaluation.lib.result_writers import load_dry_signal, resolve_output_dir, s
 from evaluation.run_evaluation import (DEFAULT_SPEECH, IDENTITY_COLUMNS, build_tasks,
                                        check_generations_match_store)
 from utils.acoustic_metrics import DEFAULT_OCTAVE_BANDS, DEFAULT_T60_FIT_RANGE, compute_edc
+from utils.domain_conversion import DomainConverter
 from utils.misc import get_full_path
 from utils.signal_proc import decay_rate_from_t60
 
@@ -484,8 +485,8 @@ def evaluate_set(run_dir, tag: str, run_config: dict, args) -> None:
 
     # ---------- Offsets ----------
     sr, length = config['sr_target'], generations['generated'].shape[1]
-    scale_exponent = run_config['args'].get('scale_exponent', 1.0)
-    rir_gain = run_config['model_config']['rir_gain']
+    domain_converter = DomainConverter.from_run_config(run_config)
+    scale_exponent, rir_gain = domain_converter.scale_exponent, domain_converter.rir_gain
     rt60 = np.asarray(references['rt60'][:n], dtype=np.float64)
 
     generated = generations['generated'].astype(np.float64)

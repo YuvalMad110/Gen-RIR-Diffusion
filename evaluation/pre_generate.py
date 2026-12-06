@@ -39,8 +39,8 @@ from evaluation.lib.generation_utils import (effective_sampler, generation_dir, 
 from utils.dataset_utils import build_condition_tensor
 from utils.inference_data_loading import (build_test_dataloader, data_params_from_run_config,
                                           load_pretrained_model)
+from utils.domain_conversion import DomainConverter
 from utils.misc import get_full_path
-from utils.signal_proc import model_output_to_rir, unscale_rir
 
 
 # =============================================================================
@@ -71,26 +71,6 @@ def parse_args():
 # Run settings
 # =============================================================================
 
-def resolve_unscaling(run_config: dict) -> str:
-    """
-    How this run's generated RIRs must be un-scaled, as recorded at training time.
-
-    A run from before the field was recorded is read the same way save_run_config derives it, so
-    the answer comes from what the run did rather than from which dataset it used.
-
-    Returns:
-        'condition_rt60' or 'none'.
-    """
-    recorded = run_config.get('unscaling')
-    if recorded:
-        return recorded
-
-    derived = 'condition_rt60' if run_config['args'].get('scale_rir') else 'none'
-    print(f"  run_config records no 'unscaling'; derived {derived!r} from scale_rir="
-          f"{run_config['args'].get('scale_rir')}")
-    return derived
-
-
 def check_batch_matches_model(batch, model, run_config: dict, settings: dict, device,
                               src_trgt_dist_cond: bool) -> None:
     """
@@ -118,7 +98,7 @@ def check_batch_matches_model(batch, model, run_config: dict, settings: dict, de
           f"images {tuple(batch['images'].shape) if 'images' in batch else 'none'}")
 
 
-def collect_settings(args, guidance_scale: float, run_config: dict, model, split_id: str) -> dict:
+def collect_settings(args, guidance_scale: float, run_config: dict, model, split_id: str, domain_converter) -> dict:
     """
     The settings that decide the waveforms of one guidance scale's set, as SETTINGS_KEYS names them.
 
@@ -138,14 +118,14 @@ def collect_settings(args, guidance_scale: float, run_config: dict, model, split
         'clip_sample':          args.clip_sample,
         'batch_size':           args.batch_size,
         'limit':                args.limit,
-        'unscaling':            resolve_unscaling(run_config),
+        'unscaling':            domain_converter.unscaling,
         'sr_target':            run_config['args']['sr_target'],
         'checkpoint_size_bytes': stat.st_size,
         'checkpoint_modified':  datetime.fromtimestamp(stat.st_mtime).isoformat(timespec='seconds'),
     }
 
 
-def resolve_pending_sets(args, run_config: dict, model, split_id: str) -> list:
+def resolve_pending_sets(args, run_config: dict, model, split_id: str, domain_converter) -> list:
     """
     The sets this call still has to generate, one per guidance scale.
 
@@ -158,7 +138,7 @@ def resolve_pending_sets(args, run_config: dict, model, split_id: str) -> list:
     """
     pending, conflicts = [], []
     for guidance_scale in args.guidance_scale:
-        settings = collect_settings(args, guidance_scale, run_config, model, split_id)
+        settings = collect_settings(args, guidance_scale, run_config, model, split_id, domain_converter)
         tag = generation_tag(settings['sampler'], settings['num_inference_steps'],
                              settings['guidance_scale'], settings['seed'], settings['clip_sample'],
                              settings['limit'])
@@ -187,19 +167,13 @@ def resolve_pending_sets(args, run_config: dict, model, split_id: str) -> list:
 # Generation
 # =============================================================================
 
-def generate_batch(model, batch, settings: dict, device, src_trgt_dist_cond: bool, run_config: dict):
+def generate_batch(model, batch, settings: dict, device, src_trgt_dist_cond: bool, domain_converter):
     """
-    Generate one batch of RIRs and return them as waveforms at the model's output length.
-
-    Whatever rir_domain the run used, the generated RIR is converted to a waveform, divided by
-    rir_gain and un-scaled — mirroring what training did to the dataset — so it is on the same footing as a reference RIR.
+    Generate one batch of RIRs and return them as natural waveforms, on the same footing as a reference RIR.
 
     Returns:
-        [B, T] float32 numpy array.
+        [B, N] float32 numpy array.
     """
-    a = run_config['args']
-    rir_domain = run_config['model_config']['rir_domain']
-    rir_gain = run_config['model_config']['rir_gain']
     conditions = build_condition_tensor(batch, device, src_trgt_dist_cond)
     images = batch['images'].to(device) if 'images' in batch else None
     shape = (conditions.shape[0], model.config['in_channels'], *model.sample_size)
@@ -210,15 +184,12 @@ def generate_batch(model, batch, settings: dict, device, src_trgt_dist_cond: boo
                                clip_sample=settings['clip_sample'],
                                use_ddim=settings['sampler'] == 'ddim', verbose=False)
 
-    waveforms = model_output_to_rir(generated, rir_domain, a['hop_length'], a['n_fft'], rir_gain)
-    if settings['unscaling'] == 'condition_rt60':
-        waveforms = unscale_rir(waveforms, a['sr_target'], batch['rt60'].cpu(), a.get('scale_exponent', 1.0))
-
+    waveforms = domain_converter.model_to_waveform(generated, rt60=batch.get('rt60'))   # [B, N]
     return waveforms.cpu().numpy().astype(np.float32)
 
 
 def generate_test_split(model, dataloader, settings: dict, device, src_trgt_dist_cond: bool,
-                        run_config: dict, limit=None) -> tuple:
+                        domain_converter, limit=None) -> tuple:
     """
     Generate over the test split in dataloader order.
 
@@ -239,7 +210,7 @@ def generate_test_split(model, dataloader, settings: dict, device, src_trgt_dist
     ids, waveforms, started = [], [], time.time()
     with torch.no_grad():
         for batch in tqdm(dataloader, desc='Generating', total=batches):
-            waveforms.append(generate_batch(model, batch, settings, device, src_trgt_dist_cond, run_config))
+            waveforms.append(generate_batch(model, batch, settings, device, src_trgt_dist_cond, domain_converter))
             ids.extend(batch['sample_id'])
             if limit and len(ids) >= limit:
                 break
@@ -264,11 +235,13 @@ def main():
 
     # ---------- Load the model and the split it was trained against ----------
     model, run_config = load_pretrained_model(args.run_dir, device)
+    domain_converter = DomainConverter.from_run_config(run_config)
+    domain_converter.check_model(model)
     test_dataset = build_reference_dataset(run_config)
     split_id, _ = resolve_split_id(run_config, test_dataset)
 
     # ---------- Resolve what this run would generate, and what of it already exists ----------
-    pending = resolve_pending_sets(args, run_config, model, split_id)
+    pending = resolve_pending_sets(args, run_config, model, split_id, domain_converter)
     if not pending:
         return
 
@@ -285,7 +258,7 @@ def main():
         print(f'\nSet {i}/{len(pending)}, guidance {settings["guidance_scale"]:g}: generating over {len(test_dataset):,} test pairs'
               + (f', stopping at {args.limit:,}' if args.limit else '') + f' on {device}')
         ids, generated = generate_test_split(model, dataloader, settings, device, src_trgt_dist_cond,
-                                             run_config, limit=args.limit)
+                                             domain_converter, limit=args.limit)
 
         config = {**settings, 'created': datetime.now().isoformat(timespec='seconds'),
                   'run_dir': str(Path(args.run_dir).resolve()), 'n_samples': len(ids),

@@ -1,22 +1,21 @@
 import torch
 from typing import List, Tuple
-from utils.signal_proc import scale_rir, zero_tail
+from utils.signal_proc import zero_tail
 
 
 def scale_collate_fn(sr: float,
                      db_cutoff: float = -40.0,
-                     scale_rir_flag: bool = True,
-                     scale_exponent: float = 1.0,
                      apply_zero_tail: bool = False,
                      use_rt60: bool = False):
     """
     Factory that returns a collate function for use with DataLoader.
 
     The SoundSpaces dataset guarantees that __getitem__ returns a mono RIR tensor
-    of shape [1, T]. The collate assumes this contract.
+    of shape [1, T]. The collate assumes this contract. The RIRs stay at their natural
+    decay; the run's DomainConverter scales them in the training step.
 
     The returned function produces a dict batch with keys:
-        'rir'         — [B, T] waveform
+        'rir'         — [B, T] natural waveform
         'room_dim'    — [B, 3]
         'mic_loc'     — [B, 3]
         'speaker_loc' — [B, 3]
@@ -30,22 +29,16 @@ def scale_collate_fn(sr: float,
     Args:
         sr:              sample rate of the RIRs
         db_cutoff:       dB level the zero-tail cutoff point is read at
-        scale_rir_flag:  whether to flatten each RIR's decay, at the rate its rt60 implies
-        scale_exponent:  share of that decay to flatten; 1 cancels it, 0 leaves the RIR as it is
         apply_zero_tail: whether to zero the signal after the db_cutoff point
         use_rt60:        must match the dataset's own use_rt60, since it sets how many fields each sample carries
     """
 
-    def _process_rirs(rirs, rt60s):
+    def _process_rirs(rirs):
         # Stack mono RIRs [1, T] → [B, 1, T], then squeeze to [B, T] for processing
         batch_rirs = torch.stack(rirs).squeeze(1)  # [B, T]
 
-        # Zeroing runs first, so the cutoff point is read off the natural decay
         if apply_zero_tail:
             batch_rirs = zero_tail(batch_rirs, sr, db_cutoff)
-
-        if scale_rir_flag:
-            batch_rirs = scale_rir(batch_rirs, sr, rt60s, scale_exponent)
 
         return batch_rirs
 
@@ -71,7 +64,7 @@ def scale_collate_fn(sr: float,
             rt60 = None
 
         d = {
-            'rir':       _process_rirs(rirs, rt60),
+            'rir':       _process_rirs(rirs),
             'scene':     list(scenes),
             'sample_id': list(sample_ids),
             **_stack_locs(room_dims, mic_locs, speaker_locs),

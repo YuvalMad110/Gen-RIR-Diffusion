@@ -36,7 +36,7 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from utils.signal_proc import model_output_to_rir, unscale_rir_from_reference
+from utils.domain_conversion import DomainConverter
 from utils.inference_data_loading import (
     load_pretrained_model, data_params_from_run_config,
     build_test_dataloader,
@@ -102,20 +102,13 @@ def run_inference_for_pair(
     model,
     batch: Dict,
     device: torch.device,
-    data_info: Dict,
+    domain_converter,
     args,
     src_trgt_dist_cond: bool,
 ) -> np.ndarray:
-    """Run DDIM inference for a single batch (B=1) and return the generated waveform.
-
-    When scale_rir is active the generated waveform is un-scaled with the decay rate
-    fitted to the reference RIR in the batch.
+    """Run DDIM inference for a single batch (B=1) and return the generated natural waveform [N],
+    converted by the model's own DomainConverter (un-scaled from the conditioning rt60 when the run scales).
     """
-    sr = data_info['sr_target']
-    hop_length = data_info['hop_length']
-    n_fft = data_info['n_fft']
-    scale_rir = data_info.get('scale_rir', False)
-
     conditions = build_condition_tensor(batch, device, src_trgt_dist_cond)
 
     has_image_encoder = (
@@ -137,20 +130,9 @@ def run_inference_for_pair(
             images=images,
         )
 
-    if torch.is_tensor(gen_spec):
-        gen_spec = gen_spec.cpu().numpy()
+        gen_wave = domain_converter.model_to_waveform(gen_spec, rt60=batch.get('rt60'))   # [1, N]
 
-    gen_wave = model_output_to_rir(gen_spec[0], data_info['rir_domain'], hop_length, n_fft, data_info['rir_gain']) # [T]
-
-    if scale_rir:
-        rirs = batch['rir']
-        ref_np = rirs[0].cpu().numpy().squeeze() if torch.is_tensor(rirs[0]) else np.array(rirs[0]).squeeze()
-
-        real_t = torch.tensor(ref_np, dtype=torch.float32).unsqueeze(0)
-        gen_t  = torch.tensor(gen_wave, dtype=torch.float32).unsqueeze(0)
-        gen_wave = unscale_rir_from_reference(gen_t, real_t, sr, data_info['scale_exponent'], data_info.get('db_cutoff', -40))[0].cpu().numpy()
-
-    return gen_wave
+    return gen_wave[0].cpu().numpy()
 
 
 # =============================================================================
@@ -550,6 +532,12 @@ def main():
     src_trgt_dist_cond_1 = run_config_1['model_config']['src_trgt_dist_cond']
     src_trgt_dist_cond_2 = run_config_2['model_config']['src_trgt_dist_cond']
 
+    # Each model converts its output with its own run's settings
+    domain_converter_1 = DomainConverter.from_run_config(run_config_1)
+    domain_converter_2 = DomainConverter.from_run_config(run_config_2)
+    domain_converter_1.check_model(model_1)
+    domain_converter_2.check_model(model_2)
+
     data_info = data_params_from_run_config(run_config_1)
 
     # Split compatibility check
@@ -610,9 +598,9 @@ def main():
         condition_np = build_condition_tensor(batch, device, src_trgt_dist_cond_1)[0].cpu().numpy()
 
         print(f"    Inference — Model I...")
-        gen_wave_1 = run_inference_for_pair(model_1, batch, device, data_info, args, src_trgt_dist_cond_1)
+        gen_wave_1 = run_inference_for_pair(model_1, batch, device, domain_converter_1, args, src_trgt_dist_cond_1)
         print(f"    Inference — Model II...")
-        gen_wave_2 = run_inference_for_pair(model_2, batch, device, data_info, args, src_trgt_dist_cond_2)
+        gen_wave_2 = run_inference_for_pair(model_2, batch, device, domain_converter_2, args, src_trgt_dist_cond_2)
 
         # Align lengths
         gen_1, ref_a = align_rir_lengths(gen_wave_1, ref_wave, mode='pad')

@@ -5,11 +5,10 @@ import datetime
 import logging
 import torch
 import torch.nn.functional as F
-import shutil
 from torch.utils.data import DataLoader
 from torch.amp import autocast, GradScaler
-from utils.misc import save_metric, get_timestamped_logdir, plot_signals
-from utils.signal_proc import batch_c50, batch_edc_error, model_output_to_rir, rir_to_model_input, unscale_rir
+from utils.misc import save_metric, plot_signals
+from utils.signal_proc import batch_c50, batch_edc_error
 from utils.dataset_utils import build_condition_tensor
 from tqdm import tqdm
 from diffusers import DDPMScheduler
@@ -24,6 +23,8 @@ from diffusers import DDPMScheduler
 class DiffusionTrainer():
     def __init__(self,
                  device,
+                 logdir,
+                 domain_converter,
                  lr=1e-4,
                  epochs=20,
                  checkpoint_freq=10,
@@ -32,19 +33,17 @@ class DiffusionTrainer():
                  optimizer=None,
                  noise_scheduler=None,
                  accelerator=None,
-                 n_fft=256,
-                 hop_length=64,
-                 rir_domain='spectrogram',
-                 rir_gain=1.0,
                  run_header="",
                  src_trgt_dist_cond=False,
-                 sr=None,
                  loss_weighting=None,
                  c50_loss=None,
                  edc_loss=None,
-                 scale_rir=False,
-                 scale_exponent=1.0,
                  patience=15):
+        """
+        Args:
+            logdir:           The run folder, created by run_train; the model and the plots are written there
+            domain_converter: The run's DomainConverter: waveform <-> model signal, and the sample rate
+        """
         # -------- Cfg --------
         self.model = model
         self.optimizer = optimizer
@@ -56,31 +55,18 @@ class DiffusionTrainer():
         self.checkpoint_freq = checkpoint_freq
         self.eval_freq = eval_freq
         self.patience = patience   # stop after this many epochs without a new best eval loss
-        self.logdir = get_timestamped_logdir('outputs/not_completed')
-        self.n_fft = n_fft
-        self.hop_length = hop_length
-        self.rir_domain = rir_domain
-        self.rir_gain = rir_gain
+        self.logdir = logdir
+        self.domain_converter = domain_converter
+        self.sr = domain_converter.sr
         self.run_header = run_header
         self.src_trgt_dist_cond = src_trgt_dist_cond
-        self.sr = sr
         self.loss_weighting = loss_weighting
         self.c50_loss = c50_loss
         self.edc_loss = edc_loss
-        self.scale_rir = scale_rir
-        self.scale_exponent = scale_exponent
         # Setup Accelerator for DDP/AMP
         self.accelerator = accelerator
-        if self.accelerator.is_main_process:
-            os.makedirs(self.logdir, exist_ok=False)
-            os.makedirs(os.path.join(self.logdir, 'plots'), exist_ok=False)
-            os.makedirs(os.path.join(self.logdir, 'configs'), exist_ok=False)
-            logging.basicConfig(filename=os.path.join(self.logdir, "train.log"),
-                                level=logging.DEBUG,
-                                format='%(asctime)s - %(message)s')
-            logging.getLogger('matplotlib').setLevel(logging.WARNING)
 
-    
+
     def train(self, train_dataloader: DataLoader, eval_dataloader: DataLoader = None):
         """
         Train the diffusion model with optional evaluation.
@@ -95,8 +81,7 @@ class DiffusionTrainer():
         best_model_dict = None
         self.train_dataloader_len = len(train_dataloader)
         self.eval_dataloader_len = len(eval_dataloader)
-        new_logdir = os.path.join(os.path.dirname(os.path.dirname(self.logdir)), 'finished', os.path.basename(self.logdir))
-        
+
         # ============= Prepare with accelerator =============
         self.model, self.optimizer, train_dataloader, eval_dataloader = self.accelerator.prepare(
             self.model, self.optimizer, train_dataloader, eval_dataloader)
@@ -133,19 +118,13 @@ class DiffusionTrainer():
             
             # save metrics plots
             self._plot_all_metrics(losses_per_epoch)
-            
-            # move run outputs to the finished folder
-            shutil.move(self.logdir, new_logdir)
-            
+
             # final log
             total_elapsed_time = datetime.timedelta(seconds=int(time.time() - train_start_time))
-            final_msg = f"""###########\nTraining finished successfully after {total_elapsed_time}
-                         Best model saved at epoch {best_model_dict['epoch']} with eval loss {best_loss:.4f}\n
-                         save path: {new_logdir}\n###########"""
+            final_msg = (f"###########\nTraining finished after {total_elapsed_time}. "
+                         f"Best model at epoch {best_model_dict['epoch']}, eval loss {best_loss:.4f}\n###########")
             logging.info(final_msg)
             print(final_msg)
-            
-        return new_logdir
 
     def _log_run_header(self, train_dataloader, eval_dataloader):
         _P = "          "
@@ -226,10 +205,8 @@ class DiffusionTrainer():
     def _denoised_waveforms(self, noise_pred, noisy_rirs, timesteps, batch):
         """The waveform the noise estimate implies and the batch's own, at their natural decay.
 
-        The prediction is the clean model input the noise estimate implies, converted back to a
-        waveform, divided by rir_gain and, when training scales the RIRs, returned to its natural
-        decay. The reference is the batch's own waveform under the same treatment, so both sides
-        are measured the same way. Both are cut to the length they share.
+        The prediction is the clean model signal the noise estimate implies, converted back to a
+        natural waveform by the run's DomainConverter. The reference is the batch's own waveform.
 
         Args:
             noise_pred: Predicted noise [batch, 1, 1, time] or [batch, 2, freq, frame]
@@ -246,16 +223,8 @@ class DiffusionTrainer():
 
         shaped    = alphas.view(-1, 1, 1, 1)
         denoised  = (noisy_rirs.float() - (1 - shaped).sqrt() * noise_pred.float()) / shaped.sqrt()
-        predicted = model_output_to_rir(denoised, self.rir_domain, self.hop_length, self.n_fft, self.rir_gain) # [batch, time]
-        reference = batch['rir'].to(device).float()                                # [batch, time]
-
-        length    = min(predicted.shape[-1], reference.shape[-1])
-        predicted, reference = predicted[..., :length], reference[..., :length]
-
-        if self.scale_rir:
-            rt60      = batch['rt60'].to(device)
-            predicted = unscale_rir(predicted, self.sr, rt60, self.scale_exponent)
-            reference = unscale_rir(reference, self.sr, rt60, self.scale_exponent)
+        predicted = self.domain_converter.model_to_waveform(denoised, rt60=batch.get('rt60'))   # [batch, time]
+        reference = batch['rir'].to(device).float()                                              # [batch, time]
 
         return predicted, reference, alphas
 
@@ -335,8 +304,8 @@ class DiffusionTrainer():
             rt60 = batch['rt60'].to(noise.device)                          # [B]
             alpha = abs(self.loss_weighting['db_threshold']) / 60.0
             T = noise.shape[-1]                                            # positions on the last axis
-            # Positions per second: samples on waveform, STFT frames on spectrogram
-            rate = self.sr if self.rir_domain == 'waveform' else self.sr / self.hop_length
+            # Positions per second along the last axis: samples on waveform, STFT frames on spectrogram
+            rate = self.domain_converter.positions_per_second
             t = torch.arange(T, device=noise.device) / rate               # [T] seconds
             cutoff = (rt60 * alpha).clamp(max=T / rate)                   # [B]
             mask = (t.unsqueeze(0) < cutoff.unsqueeze(1)).float()         # [B, T]
@@ -350,7 +319,7 @@ class DiffusionTrainer():
         """Common forward step for training and evaluation.
 
         batch is a dict produced by scale_collate_fn with keys:
-            'rir'         — [B, T] waveform (collate scaling applied)
+            'rir'         — [B, T] natural waveform
             'room_dim'    — [B, 3]
             'mic_loc'     — [B, 3]
             'speaker_loc' — [B, 3]
@@ -359,8 +328,8 @@ class DiffusionTrainer():
             'images'      — [B, N, 3, H, W]  (SoundSpaces only, optional)
         """
         # ---- prepare the diffusion input ----
-        rir = rir_to_model_input(batch['rir'].to(self.device), self.rir_domain,
-                                 self.hop_length, self.n_fft, self.rir_gain)   # [B, 1, 1, T] or [B, 2, F, T]
+        rir = self.domain_converter.waveform_to_model(batch['rir'].to(self.device),
+                                                      rt60=batch.get('rt60'))  # [B, 1, 1, T] or [B, 2, F, T]
 
         # ---- build scalar conditioning ----
         condition = build_condition_tensor(batch, self.device, self.src_trgt_dist_cond)

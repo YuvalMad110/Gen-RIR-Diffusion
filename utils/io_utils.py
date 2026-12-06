@@ -201,9 +201,8 @@ def describe_input_drift(fingerprint: Optional[Dict]) -> Optional[str]:
     if not path or not os.path.exists(path):
         return f"{path} was recorded at training time but is not on disk now"
     if fingerprint.get('modified_during_run'):
-        return (f"{path} was rewritten while that run was training. The fingerprint is taken when a run "
-                f"ends, so the md5 recorded for it describes the file afterwards rather than the one the "
-                f"run read, and what this model trained on cannot be established from the run config.")
+        return (f"{path} was rewritten while that run was training, so the run may have read it both before and "
+                f"after the change, and what this model trained on cannot be established from the run config.")
 
     stat = os.stat(path)
     modified = datetime.fromtimestamp(stat.st_mtime).isoformat(timespec='seconds')
@@ -219,6 +218,27 @@ def describe_input_drift(fingerprint: Optional[Dict]) -> Optional[str]:
     return (f"{path} has changed since this model was trained: md5 {fingerprint.get('md5')} "
             f"-> {digest.hexdigest()}, {fingerprint.get('lines'):,} lines -> {stat.st_size:,} bytes. "
             f"The split and the conditioning values this evaluation serves may not be the ones it saw.")
+
+
+def mark_inputs_modified_during_run(run_dir: str) -> None:
+    """
+    Once training is over, set each input fingerprint's modified_during_run in the run's run_config.json:
+    whether the file was rewritten after the run began. The rest of the record is left as written at startup.
+    """
+    path = Path(run_dir) / 'run_config.json'
+    with open(path) as f:
+        record = json.load(f)
+    inputs = record.get('inputs')
+    if not inputs:
+        return
+
+    started = datetime.fromisoformat(inputs['started_at']).timestamp()
+    for fingerprint in inputs.values():
+        if isinstance(fingerprint, dict) and fingerprint.get('path') and os.path.exists(fingerprint['path']):
+            fingerprint['modified_during_run'] = os.stat(fingerprint['path']).st_mtime > started
+
+    with open(path, 'w') as f:
+        json.dump(record, f, indent=2)
 
 
 def save_run_config(run_dir: str, args, model_config: Dict, ie_config: Optional[Dict], git_hash: str, dataset=None,

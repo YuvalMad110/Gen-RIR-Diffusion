@@ -36,7 +36,7 @@ from run_train import resolve_c50_loss
 from trainer import DiffusionTrainer
 from utils.dataset_utils import build_condition_tensor
 from utils.inference_data_loading import load_pretrained_model
-from utils.signal_proc import rir_to_model_input
+from utils.domain_conversion import DomainConverter
 
 # Fractions of the noise loss's gradient the clarity term could be asked to carry
 TARGET_SHARES = (0.02, 0.05, 0.10, 0.20, 0.50)
@@ -80,10 +80,8 @@ def build_train_dataloader(run_config: dict, batch_size: int, workers: int):
         use_rt60=a['use_rt60_condition'],
     )
 
-    collate_fn = scale_collate_fn(
-        sr=a['sr_target'], db_cutoff=a['db_cutoff'], scale_rir_flag=a['scale_rir'],
-        scale_exponent=a.get('scale_exponent', 1.0), apply_zero_tail=a['apply_zero_tail'],
-        use_rt60=a['use_rt60_condition'])
+    collate_fn = scale_collate_fn(sr=a['sr_target'], db_cutoff=a['db_cutoff'], apply_zero_tail=a['apply_zero_tail'],
+                                  use_rt60=a['use_rt60_condition'])
 
     loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=workers,
                         collate_fn=collate_fn, drop_last=True, pin_memory=True)
@@ -105,13 +103,10 @@ def build_term_source(run_config: dict, scheduler, c50_loss: dict):
     Returns:
         An object exposing _noise_loss and _c50_term.
     """
-    a = run_config['args']
+    domain_converter = DomainConverter.from_run_config(run_config)
     source = types.SimpleNamespace(
-        noise_scheduler=scheduler, n_fft=a['n_fft'], hop_length=a['hop_length'],
-        sr=a['sr_target'], scale_rir=a['scale_rir'], scale_exponent=a.get('scale_exponent', 1.0), c50_loss=c50_loss,
-        loss_weighting=run_config['model_config'].get('loss_weighting'),
-        rir_domain=run_config['model_config']['rir_domain'],
-        rir_gain=run_config['model_config']['rir_gain'])
+        noise_scheduler=scheduler, domain_converter=domain_converter, sr=domain_converter.sr, c50_loss=c50_loss,
+        loss_weighting=run_config['model_config'].get('loss_weighting'))
     source._noise_loss         = types.MethodType(DiffusionTrainer._noise_loss, source)
     source._denoised_waveforms = types.MethodType(DiffusionTrainer._denoised_waveforms, source)
     source._timestep_weight    = types.MethodType(DiffusionTrainer._timestep_weight, source)
@@ -147,8 +142,7 @@ def measure_batch(batch, model, source, scheduler, device, src_trgt_dist_cond: b
         The two gradient norms and the two loss values, or None when no sample in the batch
         carried a defined clarity on both sides.
     """
-    rir       = rir_to_model_input(batch['rir'].to(device), source.rir_domain,
-                                   source.hop_length, source.n_fft, source.rir_gain)
+    rir       = source.domain_converter.waveform_to_model(batch['rir'].to(device), rt60=batch.get('rt60'))
     condition = build_condition_tensor(batch, device, src_trgt_dist_cond)
     images    = batch['images'].to(device) if 'images' in batch else None
 

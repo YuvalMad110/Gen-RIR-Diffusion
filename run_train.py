@@ -1,6 +1,8 @@
 import os
 import gc
 import json
+import shutil
+import logging
 import argparse
 from datetime import datetime
 from accelerate import Accelerator
@@ -17,9 +19,10 @@ from RIRDiffusionModel import RIRDiffusionModel
 from image_encoder import ImageEncoder
 from diffusers import DDPMScheduler
 from trainer import DiffusionTrainer
-from utils.misc import str2bool, filter_threshold, get_git_hash, build_run_header, get_full_path
+from utils.misc import str2bool, filter_threshold, get_git_hash, build_run_header, get_full_path, get_timestamped_logdir
 from utils.epoch_subset_sampler import EpochSubsetSampler
-from utils.io_utils import save_run_config, save_split_identities
+from utils.io_utils import save_run_config, save_split_identities, mark_inputs_modified_during_run
+from utils.domain_conversion import DomainConverter
 
 _DEFAULT_CFG     = 'model_config_VisualCond_MP3D.json'
 
@@ -163,7 +166,7 @@ def load_model_config(config_path, use_rt60_condition=False):
         raise ValueError(f"Unknown rir_domain '{rir_domain}'; expected one of {sorted(RIR_DOMAINS)}")
     # x_0 is multiplied by this before noising and divided by it after denoising, so the schedule
     # sees a standard deviation near 1; 1.0 leaves the amplitude as the collate produced it
-    rir_gain = model_config.pop('rir_gain', 1.0)
+    rir_gain = model_config.pop('rir_gain')
     if not rir_gain > 0:
         raise ValueError(f"rir_gain must be positive, got {rir_gain}")
     # input_cond_dim: base 9-dim + 1 for RT60 if enabled; +1 if src_trgt_dist_cond
@@ -307,6 +310,58 @@ def get_sample_size(dataloader, rir_domain, n_fft, hop_length):
 
 
 # =============================================================================
+# Run folder
+# =============================================================================
+
+def create_run_dir(accelerator) -> str:
+    """Create the run's folder under outputs/not_completed, with plots/ and configs/, and log to its train.log."""
+    run_dir = get_timestamped_logdir('outputs/not_completed')
+    if accelerator.is_main_process:
+        os.makedirs(run_dir)
+        os.makedirs(os.path.join(run_dir, 'plots'))
+        os.makedirs(os.path.join(run_dir, 'configs'))
+        logging.basicConfig(filename=os.path.join(run_dir, 'train.log'), level=logging.DEBUG,
+                            format='%(asctime)s - %(message)s')
+        logging.getLogger('matplotlib').setLevel(logging.WARNING)
+    return run_dir
+
+
+def write_run_record(run_dir, args, model, ie_config, git_hash, datasets, started_at) -> None:
+    """Write what defines the run, before training starts: run_config.json, the split identities and configs/."""
+    train_dataset, _, test_dataset = datasets
+    save_run_config(run_dir, args, model.config, ie_config, git_hash, train_dataset, started_at,
+                    DATASET_DEFAULTS[args.scene_dataset], test_dataset=test_dataset)
+    save_split_identities(run_dir, datasets)
+
+    configs_dir = os.path.join(run_dir, 'configs')
+    with open(os.path.join(configs_dir, 'model_config.json'), 'w') as f:
+        json.dump(model.config, f, indent=2)
+    shutil.copy(args.model_config, os.path.join(configs_dir, 'model_config_original.json'))
+    if args.room_overview_config is not None:
+        shutil.copy(args.room_overview_config, os.path.join(configs_dir, 'room_overview_config.json'))
+
+
+def build_domain_converter(run_dir, model) -> DomainConverter:
+    """The run's DomainConverter, read from the run_config.json just written, checked against the model."""
+    with open(os.path.join(run_dir, 'run_config.json')) as f:
+        domain_converter = DomainConverter.from_run_config(json.load(f))
+    domain_converter.check_model(model)
+    return domain_converter
+
+
+def finish_run(run_dir) -> str:
+    """Record whether an input changed during training, then move the run folder to outputs/finished.
+
+    Returns:
+        The run folder's new path.
+    """
+    mark_inputs_modified_during_run(run_dir)
+    finished_dir = os.path.join(os.path.dirname(os.path.dirname(run_dir)), 'finished', os.path.basename(run_dir))
+    shutil.move(run_dir, finished_dir)
+    return finished_dir
+
+
+# =============================================================================
 # Post-training evaluation
 # =============================================================================
 
@@ -405,9 +460,8 @@ def main():
     print(f"Dataset splits: {len(train_dataset)} - {len(eval_dataset)} - {len(test_dataset)}")
 
     # ---------- Create dataloaders ----------
-    collate_fn = scale_collate_fn(
-        sr=args.sr_target, db_cutoff=args.db_cutoff, scale_rir_flag=args.scale_rir,
-        scale_exponent=args.scale_exponent, apply_zero_tail=args.apply_zero_tail, use_rt60=args.use_rt60_condition)
+    collate_fn = scale_collate_fn(sr=args.sr_target, db_cutoff=args.db_cutoff, apply_zero_tail=args.apply_zero_tail,
+                                  use_rt60=args.use_rt60_condition)
     
     train_dataloader = make_train_dataloader(train_dataset, args, collate_fn)
 
@@ -443,15 +497,25 @@ def main():
     model.config['edc_loss'] = edc_loss
     print("\n---------- Initialized model ----------\n")
     
-    # Scheduler 
+    # Scheduler
     noise_scheduler = DDPMScheduler(num_train_timesteps=args.n_timesteps)
-    # Optimizer 
+    # Optimizer
     optimizer = torch.optim.AdamW(model.get_model_params(), lr=args.lr)
     # Accelerator
     accelerator = Accelerator()
+
+    # ---------- Run folder and record; the domain converter is read back from the record ----------
+    run_dir = create_run_dir(accelerator)
+    if accelerator.is_main_process:
+        write_run_record(run_dir, args, model, ie_config, git_hash, (train_dataset, eval_dataset, test_dataset), started_at)
+    accelerator.wait_for_everyone()
+    domain_converter = build_domain_converter(run_dir, model)
+
     # Trainer
     trainer = DiffusionTrainer(
         device=device,
+        logdir=run_dir,
+        domain_converter=domain_converter,
         model=model,
         noise_scheduler=noise_scheduler,
         optimizer=optimizer,
@@ -461,42 +525,21 @@ def main():
         checkpoint_freq=args.checkpoint_freq,
         patience=args.patience,
         eval_freq=args.eval_freq,
-        n_fft=args.n_fft,
-        hop_length=args.hop_length,
-        rir_domain=rir_domain,
-        rir_gain=rir_gain,
         run_header=run_header,
         src_trgt_dist_cond=src_trgt_dist_cond,
-        sr=args.sr_target,
         loss_weighting=loss_weighting,
         c50_loss=c50_loss,
         edc_loss=edc_loss,
-        scale_rir=args.scale_rir,
-        scale_exponent=args.scale_exponent,
     )
 
     # ---------- Train ----------
     print("\n---------- Starting training... ----------\n")
-    model_path = trainer.train(train_dataloader=train_dataloader, eval_dataloader=eval_dataloader)
+    trainer.train(train_dataloader=train_dataloader, eval_dataloader=eval_dataloader)
 
-    # ---------- Save run config and model artifacts ----------
+    # ---------- Finish the run ----------
     if accelerator.is_main_process:
-        configs_dir = os.path.join(model_path, 'configs')
-
-        save_run_config(model_path, args, model.config, ie_config, git_hash, train_dataset, started_at,
-                        DATASET_DEFAULTS[args.scene_dataset], test_dataset=test_dataset)
-        save_split_identities(model_path, (train_dataset, eval_dataset, test_dataset))
-
-        with open(os.path.join(configs_dir, 'model_config.json'), 'w') as f:
-            json.dump(model.config, f, indent=2)
-
-        import shutil
-        shutil.copy(args.model_config, os.path.join(configs_dir, 'model_config_original.json'))
-
-        if args.room_overview_config is not None:
-            shutil.copy(args.room_overview_config, os.path.join(configs_dir, 'room_overview_config.json'))
-
-        print('\n---------- Training finished successfully!! ----------\n')
+        model_path = finish_run(run_dir)
+        print(f'\n---------- Run saved at {model_path} ----------\n')
 
         if args.post_train_eval:
             model = None   # the last reference main holds, so the GPU can be released

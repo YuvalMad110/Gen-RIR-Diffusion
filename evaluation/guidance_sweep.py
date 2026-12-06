@@ -32,7 +32,7 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from utils.signal_proc import model_output_to_rir, unscale_rir
+from utils.domain_conversion import DomainConverter
 from utils.inference_data_loading import (
     load_pretrained_model, data_params_from_run_config,
     build_test_dataloader, _normalize_batch_to_dict,
@@ -45,7 +45,7 @@ from evaluation.build_test_references import load_test_references, resolve_split
 from evaluation.lib.generation_utils import differing_settings, effective_sampler, list_sets, load_generations
 from evaluation.lib.metrics_utils import aggregate
 from evaluation.lib.result_writers import load_dry_signal, score_rows
-from evaluation.pre_generate import collect_settings, resolve_unscaling
+from evaluation.pre_generate import collect_settings
 from evaluation.run_evaluation import IDENTITY_COLUMNS
 import matplotlib.pyplot as plt
 
@@ -82,12 +82,10 @@ def prepare_batch(batch, device, src_trgt_dist_cond: bool = False):
     return conditions, [str(s) for s in batch['sample_id']]
 
 
-def generate_for_scale(model, conditions, guidance_scale, sample_size, data_info,
+def generate_for_scale(model, conditions, guidance_scale, sample_size, domain_converter,
                        num_inference_steps, use_ddim, clip_sample, rt60=None, images=None):
-    """Generate RIRs for one guidance scale, un-scaled the way the run was trained.
-
-    The decay is restored from the rt60 the model was conditioned on, matching what
-    pre_generate writes, so these waveforms are on the same footing as a stored generation set.
+    """Generate RIRs for one guidance scale, converted to natural waveforms by the run's DomainConverter,
+    as pre_generate writes them, so they are on the same footing as a stored generation set.
 
     Returns:
         A list of 1-D numpy arrays, one per sample, in batch order.
@@ -99,10 +97,7 @@ def generate_for_scale(model, conditions, guidance_scale, sample_size, data_info
         cond=conditions, shape=shape, num_inference_steps=num_inference_steps,
         guidance_scale=guidance_scale, clip_sample=clip_sample, verbose=False, use_ddim=use_ddim, images=images)
 
-    waveforms = model_output_to_rir(generated, data_info['rir_domain'], data_info['hop_length'],
-                                    data_info['n_fft'], data_info['rir_gain'])        # [B, T]
-    if rt60 is not None:
-        waveforms = unscale_rir(waveforms.cpu(), data_info['sr_target'], rt60, data_info['scale_exponent'])
+    waveforms = domain_converter.model_to_waveform(generated, rt60=rt60)       # [B, N]
     return [w for w in waveforms.cpu().numpy().astype(np.float32)]
 
 
@@ -650,6 +645,8 @@ def main():
     # Load model
     print("Loading model...")
     model, run_config = load_pretrained_model(model_dir, device)
+    domain_converter = DomainConverter.from_run_config(run_config)
+    domain_converter.check_model(model)
     data_info = data_params_from_run_config(run_config)
     src_trgt_dist_cond = run_config['model_config'].get('src_trgt_dist_cond', False)
     args.num_inference_steps = args.num_inference_steps or model.n_timesteps
@@ -687,7 +684,8 @@ def main():
 
     # The settings every scale must have, and the stored sets that have them
     args.run_dir, args.limit = model_dir, None          # read by collect_settings; only full-split sets are used
-    settings_by_scale = {scale: collect_settings(args, scale, run_config, model, split_id) for scale in scales}
+    settings_by_scale = {scale: collect_settings(args, scale, run_config, model, split_id, domain_converter)
+                         for scale in scales}
     found, near_misses = find_stored_sets(model_dir, settings_by_scale)
     to_generate = resolve_scales_to_generate(scales, found, near_misses, args,
                                              is_subset=isinstance(test_dataset, torch.utils.data.Subset))
@@ -699,7 +697,6 @@ def main():
 
     sample_size = tuple(model.sample_size)
     sr = data_info['sr_target']
-    unscaling = resolve_unscaling(run_config)
 
     # The store holds each reference at its native length together with the rt60, C50 and DRR the
     # preparation scripts measured on it, so nothing about the reference is re-measured here
@@ -728,14 +725,14 @@ def main():
                 conditions, sample_ids = prepare_batch(batch, device, src_trgt_dist_cond)
                 batch_dict = _normalize_batch_to_dict(batch)
                 images = batch_dict['images'].to(device) if 'images' in batch_dict else None
-                rt60 = batch_dict['rt60'].cpu() if unscaling == 'condition_rt60' else None
+                rt60 = batch_dict.get('rt60')
 
                 # Every scale starts this batch from the same noise
                 noise_state = get_noise_state(device)
                 for scale in to_generate:
                     set_noise_state(noise_state, device)
                     waveforms = generate_for_scale(
-                        model, conditions, scale, sample_size, data_info,
+                        model, conditions, scale, sample_size, domain_converter,
                         args.num_inference_steps, args.use_ddim, args.clip_sample, rt60, images=images)
                     generated[scale].update(zip(sample_ids, waveforms))
 

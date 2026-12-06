@@ -100,7 +100,7 @@ from utils.inference_data_loading import (
 )
 from utils.dataset_utils import build_condition_tensor
 from utils.misc import str2bool, get_full_path
-from utils.signal_proc import model_output_to_rir, unscale_rir_from_reference
+from utils.domain_conversion import DomainConverter
 
 # --- Dereverberation model interface -----------------------------------------
 from evaluation.lib.dereverberation_models import build_dereverb_model, DEREVERB_SR, DereverbModel
@@ -115,17 +115,19 @@ def load_diffusion_model(model_dir: Path, device: torch.device):
 
     Returns
     -------
-    model     : RIRDiffusionModel ready for inference
-    data_info : dict with training hyper-parameters (sr_target, hop_length,
-                n_fft, split ratios, scale_rir flag, …)
-    run_config: Full run_config dict (run_config['args'] holds all data params)
+    model            : RIRDiffusionModel ready for inference
+    data_info        : dict with the data parameters (sr_target, split ratios, …)
+    run_config       : Full run_config dict (run_config['args'] holds all data params)
+    domain_converter : the run's DomainConverter, checked against the model
     """
     print(f"  Loading diffusion model from:\n    {model_dir}")
     model, run_config = load_pretrained_model(model_dir, device)
     data_info = data_params_from_run_config(run_config)
+    domain_converter = DomainConverter.from_run_config(run_config)
+    domain_converter.check_model(model)
     print(f"  Native SR : {data_info['sr_target']} Hz | "
-          f"scale_rir : {data_info.get('scale_rir', False)}")
-    return model, data_info, run_config
+          f"unscaling : {domain_converter.unscaling}")
+    return model, data_info, run_config, domain_converter
 
 
 
@@ -231,19 +233,18 @@ def compute_metrics(clean: np.ndarray, reverb: np.ndarray, dereverb: np.ndarray)
 # SECTION 5 — Batched RIR generation with the diffusion model
 # =============================================================================
 
-def generate_rir_batch(model, conditions: torch.Tensor, data_info: dict, device: torch.device,
+def generate_rir_batch(model, conditions: torch.Tensor, domain_converter, rt60, device: torch.device,
                        guidance_scale: float, use_ddim: bool, num_inference_steps: int, clip_sample: bool,
                        images=None) -> list:
     """Generate a batch of RIR waveforms conditioned on room/position metadata.
 
-    The diffusion model outputs spectrograms in the model's native sample rate
-    (data_info['sr_target']).  This function converts them to waveforms and
-    returns them still at that native rate; resampling to DEREVERB_SR happens
-    in the evaluation loop after any necessary amplitude un-scaling.
+    The run's DomainConverter turns the model output into natural waveforms (un-scaled from the
+    conditioning rt60 when the run scales), at the model's sample rate; resampling to DEREVERB_SR
+    happens in the evaluation loop.
 
     Returns
     -------
-    list of 1-D numpy float32 arrays at data_info['sr_target']
+    list of 1-D numpy float32 arrays at the model's sample rate
     """
     batch_size = conditions.shape[0]
     shape      = (batch_size, model.config['in_channels'], *model.sample_size)
@@ -252,22 +253,16 @@ def generate_rir_batch(model, conditions: torch.Tensor, data_info: dict, device:
                                guidance_scale=guidance_scale, clip_sample=clip_sample, verbose=False,
                                use_ddim=use_ddim, images=images)
 
-    if torch.is_tensor(generated):
-        generated = generated.cpu().numpy()
-
-    # model_output_to_rir returns a tensor; convert to numpy here so the rest of the pipeline (resample_rir, fftconvolve) works uniformly.
-    return [
-        model_output_to_rir(generated[i], data_info["rir_domain"], data_info["hop_length"], data_info["n_fft"], data_info["rir_gain"])
-        .cpu().numpy().astype(np.float32)
-        for i in range(batch_size)
-    ]
+    # Numpy from here on, so the rest of the pipeline (resample_rir, fftconvolve) works uniformly
+    waveforms = domain_converter.model_to_waveform(generated, rt60=rt60)       # [B, N]
+    return [w for w in waveforms.cpu().numpy().astype(np.float32)]
 
 
 # =============================================================================
 # SECTION 6 — Main evaluation loop
 # =============================================================================
 
-def run_evaluation(model, data_info: dict, dereverb_model: DereverbModel, test_dataloader, speech_files: list, device: torch.device, guidance_scale: float, use_ddim: bool, num_inference_steps: int, clip_sample: bool, rng: np.random.Generator) -> tuple:
+def run_evaluation(model, domain_converter, data_info: dict, dereverb_model: DereverbModel, test_dataloader, speech_files: list, device: torch.device, guidance_scale: float, use_ddim: bool, num_inference_steps: int, clip_sample: bool, rng: np.random.Generator) -> tuple:
     """
     Iterate over all batches in the GTU test set.
 
@@ -275,10 +270,9 @@ def run_evaluation(model, data_info: dict, dereverb_model: DereverbModel, test_d
     ──────────────
     1. Build the [B, 10] condition tensor from room/position/RT60 metadata.
     2. Generate a batch of RIRs with the diffusion model (same conditions as
-       the real ones so the comparison is fair).
-    3. Undo the amplitude scaling applied during training if scale_rir=True.
-    4. Resample both real and generated RIRs to DEREVERB_SR (16 kHz).
-    5. For each sample in the batch:
+       the real ones so the comparison is fair), as natural waveforms.
+    3. Resample both real and generated RIRs to DEREVERB_SR (16 kHz).
+    4. For each sample in the batch:
          a. Pick a random LibriSpeech utterance.
          b. Create two reverberant signals (real RIR / generated RIR).
          c. Dereverberate both with the U-Net.
@@ -290,7 +284,6 @@ def run_evaluation(model, data_info: dict, dereverb_model: DereverbModel, test_d
     all_gen  : list of metric dicts for generated-RIR reverberant speech
     """
     native_sr = data_info["sr_target"]
-    scale_rir  = data_info.get("scale_rir", False)
 
     # Minimum clean speech length required by the dereverberation model
     min_speech_samples = dereverb_model.min_speech_samples
@@ -311,20 +304,9 @@ def run_evaluation(model, data_info: dict, dereverb_model: DereverbModel, test_d
         images = batch['images'].to(device) if 'images' in batch else None
 
         # --- Generate RIRs conditioned on the same metadata as the real ones ----
-        gen_waves_native = generate_rir_batch(model, conditions, data_info, device,
+        gen_waves_native = generate_rir_batch(model, conditions, domain_converter, batch.get('rt60'), device,
                                               guidance_scale, use_ddim, num_inference_steps, clip_sample,
                                               images=images)
-
-        # --- Un-scale generated RIRs if amplitude scaling was used in training --
-        if scale_rir:
-            real_tensor = torch.stack(
-                [torch.tensor(w, dtype=torch.float32) for w in real_waves_native]
-            )
-            gen_tensor = torch.stack(
-                [torch.tensor(w, dtype=torch.float32) for w in gen_waves_native]
-            )
-            gen_unscaled = unscale_rir_from_reference(gen_tensor, real_tensor, native_sr, data_info["scale_exponent"], data_info.get("db_cutoff", -40))
-            gen_waves_native = [g.cpu().numpy() for g in gen_unscaled]
 
         # --- Resample both RIR sets to 16 kHz for the dereverberation model ----
         real_waves_16k = [resample_rir(w, native_sr, DEREVERB_SR) for w in real_waves_native]
@@ -608,7 +590,7 @@ def main():
 
     # ── Load models ───────────────────────────────────────────────────────────
     print("── Loading RIR diffusion model ─────────────────────────────────────────")
-    model, data_info, run_config = load_diffusion_model(model_dir, device)
+    model, data_info, run_config, domain_converter = load_diffusion_model(model_dir, device)
     args.num_inference_steps = args.num_inference_steps or model.n_timesteps
 
     # Warn if guidance is requested but model was not trained with CFG
@@ -652,7 +634,7 @@ def main():
         f"  |  ddim={args.use_ddim}  |  clip={args.clip_sample}  |  batch={args.batch_size}"
     )
 
-    all_real, all_gen, samples = run_evaluation(model, data_info, dereverb_model, test_dataloader, speech_files, device, args.guidance_scale, args.use_ddim, args.num_inference_steps, args.clip_sample, rng)
+    all_real, all_gen, samples = run_evaluation(model, domain_converter, data_info, dereverb_model, test_dataloader, speech_files, device, args.guidance_scale, args.use_ddim, args.num_inference_steps, args.clip_sample, rng)
 
     if not all_real:
         print("\nNo valid samples were processed. Check data paths and signal lengths.")
