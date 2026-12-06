@@ -7,7 +7,7 @@ import argparse
 from datetime import datetime
 from accelerate import Accelerator
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 import sys
 # Make sure the project root is in sys.path
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
@@ -279,16 +279,33 @@ def num_workers_test(dataset, nWorkers=[0,1,4,8,10, 12, 14, 16,18], batch_size=1
 # Data loading
 # =============================================================================
 
-def make_train_dataloader(dataset, args, collate_fn):
-    """Build the training DataLoader, using EpochSubsetSampler when nSamples is set."""
-    if args.nSamples and args.nSamples < len(dataset):
-        sampler = EpochSubsetSampler(len(dataset), args.nSamples)
-        return DataLoader(dataset, batch_size=args.batch_size, sampler=sampler,
-                          num_workers=args.workers, collate_fn=collate_fn,
-                          drop_last=True, pin_memory=torch.cuda.is_available())
-    return DataLoader(dataset, batch_size=args.batch_size, shuffle=True,
-                      num_workers=args.workers, collate_fn=collate_fn,
-                      drop_last=True, pin_memory=torch.cuda.is_available())
+def make_dataloader(dataset, args, collate_fn, split: str) -> DataLoader:
+    """
+    Build the 'train' or 'eval' DataLoader. Without --nSamples each covers its whole split, shuffled.
+
+    With --nSamples, training draws nSamples new random rows each epoch (EpochSubsetSampler). Eval keeps one random
+    subset, drawn once at random_seed, of the size nSamples implies at the split ratios and at least one batch; it is
+    drawn rather than cut from the front because rows are grouped by room.
+    """
+    loader_kwargs = dict(batch_size=args.batch_size, num_workers=args.workers, collate_fn=collate_fn,
+                         pin_memory=torch.cuda.is_available())
+
+    # ---------- Train: a new subset every epoch ----------
+    if split == 'train':
+        if args.nSamples and args.nSamples < len(dataset):
+            sampler = EpochSubsetSampler(len(dataset), args.nSamples)
+            return DataLoader(dataset, sampler=sampler, drop_last=True, **loader_kwargs)
+        return DataLoader(dataset, shuffle=True, drop_last=True, **loader_kwargs)
+
+    # ---------- Eval: one fixed subset ----------
+    if split != 'eval':
+        raise ValueError(f"split must be 'train' or 'eval', got {split!r}")
+    if args.nSamples:
+        n_eval = max(args.batch_size, round(args.nSamples * args.eval_ratio / args.train_ratio))
+        if n_eval < len(dataset):
+            generator = torch.Generator().manual_seed(args.random_seed)
+            dataset = Subset(dataset, torch.randperm(len(dataset), generator=generator)[:n_eval].tolist())
+    return DataLoader(dataset, shuffle=True, drop_last=False, **loader_kwargs)
 
 
 def get_sample_size(dataloader, rir_domain, n_fft, hop_length):
@@ -463,10 +480,8 @@ def main():
     collate_fn = scale_collate_fn(sr=args.sr_target, db_cutoff=args.db_cutoff, apply_zero_tail=args.apply_zero_tail,
                                   use_rt60=args.use_rt60_condition)
     
-    train_dataloader = make_train_dataloader(train_dataset, args, collate_fn)
-
-    eval_dataloader = DataLoader(eval_dataset, batch_size=args.batch_size, shuffle=True, num_workers=args.workers,
-        collate_fn=collate_fn, drop_last=False, pin_memory=torch.cuda.is_available())
+    train_dataloader = make_dataloader(train_dataset, args, collate_fn, 'train')
+    eval_dataloader  = make_dataloader(eval_dataset, args, collate_fn, 'eval')
 
     sample_size = get_sample_size(train_dataloader, rir_domain, args.n_fft, args.hop_length)
     run_header = build_run_header(args, ie_config, git_hash, model_config, sample_size)
