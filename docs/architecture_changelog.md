@@ -16,6 +16,7 @@ Records every change that affects the model architecture.
 | 2026-08-06 | Fixed | No | ~~Remove ReLU after last layer of condition encoder MLP~~ (reverted same day — ReLU restored; all trained models use ReLU on every layer) |
 | 2026-08 | Configurable | Yes | Source-target distance appended to condition vector (`src_trgt_dist_cond`) |
 | 2026-11 | Configurable | Yes | RIR representation and amplitude gain (`rir_domain`, `rir_gain`) |
+| 2026-12 | Configurable | Yes | All conversion through `DomainConverter`; every signal setting required (`rir_domain`, `rir_gain`, `scale_exponent`) |
 
 ---
 
@@ -89,3 +90,27 @@ Patched to `rir_domain: spectrogram`, `rir_gain: 1.0`: `Oct17_13-35-26_dsief08`,
 
 The per-run `configs/model_config*.json` snapshots are not patched; nothing reads them back, so they
 stay as the record of what each run was given.
+
+---
+
+## 2026-12
+
+### [Configurable / Breaking] Conversion through `DomainConverter`; every signal setting required
+**Settings:** `rir_domain` and `rir_gain` from `model_config`; `sr_target`, `sample_max_sec`, `n_fft`, `hop_length`,
+`scale_rir` and `scale_exponent` from `args` of `run_config.json`. All required, with no defaults.
+
+`DomainConverter` in `utils/domain_conversion.py` is the single conversion point between the natural waveform `[B, N]`
+and the model signal, for training and for every inference, evaluation and probe script. `waveform_to_model` applies the
+rt60 decay scaling, `rir_gain` and the domain mapping; `model_to_waveform` undoes them in reverse. The collate stacks and
+zero-tails only, so `batch['rir']` is the natural waveform. `check_model` compares the model's channels and `sample_size`
+with the converter's shape. Training writes `run_config.json` before the first step and builds its converter from that
+file, as inference does.
+
+Existing checkpoints convert exactly as before. `compare_models.py` and `dereverb_eval.py` now un-scale from the
+conditioning rt60, so their outputs differ from earlier ones.
+
+**Checkpoints:** a run config without `rir_domain` is rejected, so the Replica runs in `outputs/replica/` no longer load.
+Patched with `"scale_exponent": 1.0` under `args`, the value they trained at (they predate the setting):
+`Oct17_13-35-26_dsief08`, `Oct17_13-43-44_dsief08`, `Oct24_22-00-05_dsief08`, `Nov02_10-25-13_dsief08`,
+`Nov12_22-30-50_dsief08`, `Nov12_22-33-30_dsief08`, `Nov16_01-16-23_dsief06`, `Nov16_01-26-46_dsief08`,
+`Nov17_19-08-10_dsief08`, `Nov18_21-44-57_dsief08`.
