@@ -437,9 +437,9 @@ class DiffusionTrainer():
                 'use_cond_encoder': model_unwrapped.use_cond_encoder,
                 'model_nParams': model_unwrapped.count_parameters(),
                 'model_config': model_unwrapped.config,
-                'state_dict': model_unwrapped.state_dict(),
-                'optimizer': self.optimizer.state_dict(),
-                'losses_per_epoch': losses_per_epoch
+                'state_dict': cpu_copy(model_unwrapped.state_dict()),
+                'optimizer': cpu_copy(self.optimizer.state_dict()),
+                'losses_per_epoch': losses_per_epoch   # live: the saved file carries the history up to the last epoch
             }
             
         # Save best model every checkpoint_freq epochs
@@ -451,5 +451,20 @@ class DiffusionTrainer():
         eval_loss_str = f"{avg_eval_loss:.4f}" if avg_eval_loss is not None else "N/A"
         logging.info(f"[Epoch {epoch+1}] Elapsed: {str(total_elapsed_time)}\n"
                     f"         Train Loss: {avg_train_loss:.4f} | Eval Loss: {eval_loss_str} | LR: {lr:.6f}")
-            
+
         return best_loss, best_model_dict, losses_per_epoch
+
+
+def cpu_copy(state):
+    """A copy of a nested state (dicts, lists, tuples, tensors) with every tensor detached and copied to the CPU.
+
+    state_dict() returns references to the live tensors, which later optimizer steps overwrite; this copy keeps the
+    values of the moment it is taken.
+    """
+    if torch.is_tensor(state):
+        return state.detach().to('cpu', copy=True)
+    if isinstance(state, dict):
+        return {key: cpu_copy(value) for key, value in state.items()}
+    if isinstance(state, (list, tuple)):
+        return type(state)(cpu_copy(value) for value in state)
+    return state
