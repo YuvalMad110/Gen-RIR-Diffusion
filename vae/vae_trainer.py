@@ -12,6 +12,10 @@ A run writes into its `not_completed/<id>/` (vae_handler.create_run):
 - grad_shares.csv: each weighted term's share of the decoder gradient on a fixed batch of validation RIRs
 On completion the selected weights' latent statistics and both hashes go into vae_config.json, and the run moves to
 `outputs/vae/<id>/` (vae_handler.complete_run).
+
+A run started by --extend begins with its parent's history.csv, first_steps.csv and grad_shares.csv up to the parent's
+pre-decay epoch, the parent's train.log as parent_train.log, and that epoch's state as checkpoint_last.pt, which resume()
+continues from (vae_handler.create_extension); its epochs keep the parent's numbering.
 """
 
 import contextlib
@@ -34,7 +38,7 @@ from tqdm import tqdm
 from utils.misc import save_metric
 from vae.rir_vae import normalise
 from vae.vae_data import RedrawSampler, collate_rirs
-from vae.vae_handler import check_precision, complete_run
+from vae.vae_handler import check_precision, complete_run, decay_start_epoch
 
 TERMS          = ('wave', 'spec', 'band', 'rec', 'kl')  # per-RIR quantities averaged per pass; rec = the weighted three
 NORM_LOG_STEPS = 1000       # steps whose pre-clip gradient norm is written one by one
@@ -46,13 +50,6 @@ PROBE_SIZE     = 64         # fixed validation RIRs of the gradient shares and t
 # =============================================================================
 # Schedule
 # =============================================================================
-
-def decay_start_epoch(train_cfg: dict):
-    """The first epoch of the linear decay, ⌊(1 − decay_share) · epochs⌋; None while the run is open-ended."""
-    if train_cfg['epochs'] is None:
-        return None
-    return math.floor((1 - train_cfg['decay_share']) * train_cfg['epochs'] + 1e-9)
-
 
 def learning_rate(step: int, train_cfg: dict, steps_per_epoch: int) -> float:
     """
@@ -389,7 +386,8 @@ class VAETrainer:
     # ---------- Log lines ----------
 
     def _log_start(self):
-        """The run's header: identity, sizes and schedule, then the branch RMS at initialisation or the resumed epoch."""
+        """The run's header: identity, sizes and schedule, then the branch RMS at initialisation, the parent and epoch an
+        extension continues, or the resumed epoch."""
         identity, t = self.cfg['identity'], self.tcfg
         weights = {name: sum(p.numel() for p in getattr(self.model, name).parameters()) / 1e6 for name in ('encoder', 'decoder')}
         end = 'open-ended' if t['epochs'] is None else f'{t["epochs"]} epochs, decay from epoch {decay_start_epoch(t)}'
@@ -400,12 +398,16 @@ class VAETrainer:
                       f'{end}')
         if self.start_epoch == 0:
             self.log.info('initialisation: branch RMS ' + ', '.join(f'{k[4:]} {v:.3g}' for k, v in self._branch_rms().items()))
+        elif identity['derived_from'] and len(identity['sessions']) == 1:
+            self.log.info(f'continues {identity["derived_from"]} from its epoch {self.start_epoch - 1}: trains epochs '
+                          f'{self.start_epoch}–{t["epochs"] - 1}; selection starts at epoch {self.best["epoch"]} '
+                          f'(validation rec {self.best["val_rec"]:.4g})')
         else:
             self.log.info(f'resumed at epoch {self.start_epoch}; best so far epoch {self.best["epoch"]} '
                           f'(validation rec {self.best["val_rec"]:.4g})')
 
     def _epoch_line(self, r: dict, improved: bool) -> str:
-        """The epoch's log line; it carries an ETA once the run has an end."""
+        """The epoch's log line; it carries an ETA once the run has an end, from this session's last five epochs."""
         parts = [f'epoch {r["epoch"]} lr {r["lr"]:.2e}',
                  'train ' + ' '.join(f'{k} {r["train_" + k]:.4g}' for k in TERMS),
                  'val ' + ' '.join(f'{k} {r["val_" + k]:.4g}' for k in TERMS) + (' (best)' if improved else ''),
@@ -414,5 +416,6 @@ class VAETrainer:
                  f'{r["seconds"] / 60:.1f} min, {r["peak_gb"]:.1f} GB']
         if self.tcfg['epochs'] is not None:
             remaining = self.tcfg['epochs'] - r['epoch'] - 1
-            parts[-1] += f', ETA {remaining * np.mean([h["seconds"] for h in self.history[-5:]]) / 3600:.1f} h'
+            recent = [h['seconds'] for h in self.history if h['epoch'] >= self.start_epoch][-5:]
+            parts[-1] += f', ETA {remaining * np.mean(recent) / 3600:.1f} h'
         return ' | '.join(parts)

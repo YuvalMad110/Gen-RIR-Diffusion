@@ -7,6 +7,8 @@ completes. The precision is set before torch is imported: `fp32` disables TF32 i
 CUDA_VISIBLE_DEVICES=0 python3 run_train_vae.py --beta 1e-3
 # A stopped run continued, here to a new total of 150 epochs
 CUDA_VISIBLE_DEVICES=0 python3 run_train_vae.py --resume vae_Dec01_10-00-00_dsief07 --epochs 150
+# A new run continuing a completed one from the state before its decay (checkpoint_decay_start.pt), to 200 epochs
+CUDA_VISIBLE_DEVICES=0 python3 run_train_vae.py --extend vae_Dec02_03-41-02_dsief06 --epochs 200
 # Flow check: the whole lifecycle on a few batches over 2 epochs
 CUDA_VISIBLE_DEVICES=0 python3 run_train_vae.py --debug
 """
@@ -20,7 +22,8 @@ from pathlib import Path
 PRECISIONS    = ('fp32', 'tf32')
 ROOT          = Path(__file__).resolve().parent
 MODEL_CONFIG  = ROOT / 'config' / 'vae_model.json'     # model defaults: signal, latent, architecture
-NOT_COMPLETED = ROOT / 'outputs' / 'vae' / 'not_completed'
+VAE_ROOT      = ROOT / 'outputs' / 'vae'                # completed runs
+NOT_COMPLETED = VAE_ROOT / 'not_completed'
 DEBUG_EPOCHS  = 2
 DEBUG_BATCHES = 4                   # per pass: training, validation, latent statistics
 
@@ -85,12 +88,19 @@ def parse_args():
     # Run
     parser.add_argument('--resume', metavar='ID', help='continue not_completed/<ID>/ from its last checkpoint; it takes no '
                                                        'swept setting but --epochs')
+    parser.add_argument('--extend', metavar='ID', help='a new run continuing the completed run <ID> from its '
+                                                       'checkpoint_decay_start.pt to the total --epochs, which it requires; it '
+                                                       'takes no other swept setting')
     parser.add_argument('--debug', action='store_true', help=f'the whole lifecycle on {DEBUG_BATCHES} batches per pass over '
                                                              f'{DEBUG_EPOCHS} epochs; the ID ends in _debug')
     args = parser.parse_args()
 
-    if args.debug and (args.resume or args.epochs is not None):
-        parser.error(f'--debug starts a new run of {DEBUG_EPOCHS} epochs: it takes neither --resume nor --epochs')
+    if args.resume and args.extend:
+        parser.error('--resume continues a run in training, --extend starts a new one from a completed run: give one')
+    if args.debug and (args.resume or args.extend or args.epochs is not None):
+        parser.error(f'--debug starts a new run of {DEBUG_EPOCHS} epochs: it takes neither --resume, --extend nor --epochs')
+    if args.extend and args.epochs is None:
+        parser.error('--extend needs --epochs, the new run\'s total')
     if args.epochs is not None and args.epochs < 1:
         parser.error(f'--epochs must be at least 1, got {args.epochs}')
     return args
@@ -101,11 +111,12 @@ def parse_args():
 # =============================================================================
 
 def run_precision(args) -> str:
-    """The run's precision, read without torch: a resumed run's recorded one, else --precision, else TRAINING_DEFAULTS'."""
-    if args.resume:
-        path = NOT_COMPLETED / args.resume / 'vae_config.json'
+    """The run's precision, read without torch: the one a resumed run or an extended parent recorded, else --precision, else
+    TRAINING_DEFAULTS'."""
+    if args.resume or args.extend:
+        path = (NOT_COMPLETED / args.resume if args.resume else VAE_ROOT / args.extend) / 'vae_config.json'
         if not path.is_file():
-            raise FileNotFoundError(f'no run to resume: {path} does not exist')
+            raise FileNotFoundError(f'no {"run to resume" if args.resume else "completed run to extend"}: {path} does not exist')
         with open(path) as f:
             return json.load(f)['training']['precision']
     return args.precision or TRAINING_DEFAULTS['training']['precision']
@@ -144,19 +155,24 @@ def main():
     # ---------- Imports that load torch, after the precision is set ----------
     import torch
     from vae.vae_data import build_vae_data, data_record
-    from vae.vae_handler import FLAGS, build_loss, build_vae, create_run, resolve_config, resume_run, run_label
+    from vae.vae_handler import (FLAGS, build_loss, build_vae, create_extension, create_run, extension_config, resolve_config,
+                                 resume_run, run_label)
     from vae.vae_trainer import VAETrainer
     if precision == 'tf32':
         torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True    # whatever the container's defaults
 
     # ---------- Configuration ----------
-    if args.resume:
+    defaults = load_defaults()
+    if args.resume or args.extend:
         given = [name for name in FLAGS if name != 'epochs' and getattr(args, name) is not None]
         if given:
-            raise ValueError(f'--resume takes no swept setting but --epochs; given: {", ".join(given)}')
+            raise ValueError(f'--{"resume" if args.resume else "extend"} takes no swept setting but --epochs; given: '
+                             f'{", ".join(given)}')
+    if args.resume:
         run_dir, cfg = resume_run(args.resume, args.epochs)
+    elif args.extend:
+        cfg = extension_config(args.extend, args.epochs)
     else:
-        defaults = load_defaults()
         cfg = resolve_config(defaults, **{name: getattr(args, name) for name in FLAGS})
         if args.debug:
             cfg['training'].update(epochs=DEBUG_EPOCHS, debug_batches=DEBUG_BATCHES)
@@ -165,13 +181,15 @@ def main():
     vae_data = build_vae_data(cfg)
 
     # ---------- Run directory ----------
-    if not args.resume:
+    if args.extend:
+        run_dir = create_extension(args.extend, cfg, run_label(cfg, defaults), data_record(vae_data, cfg))
+    elif not args.resume:
         run_dir = create_run(cfg, run_label(cfg, defaults), data_record(vae_data, cfg), debug=args.debug)
 
     # ---------- Model, loss, trainer ----------
     torch.manual_seed(cfg['training']['seed'])
     trainer = VAETrainer(build_vae(cfg), build_loss(cfg), cfg, run_dir, vae_data)
-    if args.resume:
+    if args.resume or args.extend:
         trainer.resume()
 
     # ---------- Train, then complete ----------

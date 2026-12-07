@@ -1,8 +1,8 @@
 """
 VAE run settings and lifecycle: the resolved configuration a run records in `vae_config.json`, the checks every
 configuration passes before a network is built from it, the precision check every VAE entry point relies on, the run
-directories (`outputs/vae/not_completed/<id>/` while training, `outputs/vae/<id>/` once completed), the two content hashes,
-and loading a completed VAE.
+directories (`outputs/vae/not_completed/<id>/` while training, `outputs/vae/<id>/` once completed), a new run continuing a
+completed one from the state before its decay (--extend), the two content hashes, and loading a completed VAE.
 
 Holds no defaults: resolve_config receives them (config/vae_model.json and TRAINING_DEFAULTS in run_train_vae.py) with the
 swept settings (FLAGS), and loading reads only the run's own vae_config.json. Values derived from the settings are computed,
@@ -10,6 +10,7 @@ never set.
 """
 
 import copy
+import csv
 import hashlib
 import json
 import math
@@ -57,6 +58,9 @@ IMPLEMENTED = {                                 # settings with one implemented 
     ('training', 'selection'):       'val_reconstruction',
 }
 
+COMPLETION_KEYS = ('selected_epoch', 'selected_val_rec', 'last_epoch', 'steps_per_epoch', 'decay_start_epoch')  # training, at completion
+EXTENSION_START = ('checkpoint_decay_start.pt', 'history.csv', 'first_steps.csv', 'grad_shares.csv', 'train.log')  # a parent's files --extend reads
+
 
 # =============================================================================
 # Configuration
@@ -97,6 +101,13 @@ def derive(cfg: dict):
     lat['r']         = h / lat['C']
     stft['hop']      = h
     stft['pad']      = (stft['n_fft'] - h) // 2
+
+
+def decay_start_epoch(train_cfg: dict):
+    """The first epoch of the linear decay, ⌊(1 − decay_share) · epochs⌋; None while the run is open-ended."""
+    if train_cfg['epochs'] is None:
+        return None
+    return math.floor((1 - train_cfg['decay_share']) * train_cfg['epochs'] + 1e-9)
 
 
 def waveform_branch_frames(n: int, strides) -> int:
@@ -228,17 +239,18 @@ def read_config(run_dir: Path) -> dict:
         return json.load(f)
 
 
-def create_run(cfg: dict, label: str, data_record: dict, debug: bool) -> Path:
+def create_run(cfg: dict, label: str, data_record: dict, debug: bool, derived_from: str = None) -> Path:
     """
     Open a new run: name it `vae_<MonDD_HH-MM-SS>_<host>` (`_debug` appended for --debug), add its identity, the data
     section's provenance and an empty latent-statistics section to cfg, create `not_completed/<id>/` and write
     vae_config.json there.
 
     Args:
-        cfg:         resolved configuration (resolve_config); completed in place
-        label:       the run's readable name (run_label)
-        data_record: the data section's provenance (vae_data.data_record)
-        debug:       a --debug run
+        cfg:          resolved configuration (resolve_config or extension_config); completed in place
+        label:        the run's readable name (run_label)
+        data_record:  the data section's provenance (vae_data.data_record)
+        debug:        a --debug run, or the extension of one
+        derived_from: the ID of the run this one continues (--extend); None for a run from scratch
     Returns:
         the run directory
     """
@@ -246,7 +258,7 @@ def create_run(cfg: dict, label: str, data_record: dict, debug: bool) -> Path:
     run_dir = VAE_ROOT / 'not_completed' / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
     cfg['identity'] = {'id': run_id, 'label': label, 'sessions': [_session(cfg)], 'completed': None,
-                       'sha256': None, 'encoder_sha256': None, 'derived_from': None}
+                       'sha256': None, 'encoder_sha256': None, 'derived_from': derived_from}
     cfg['data'].update(data_record)
     cfg['latent_statistics'] = None
     write_config(run_dir, cfg)
@@ -275,6 +287,107 @@ def resume_run(vae_id: str, epochs) -> tuple:
     cfg['identity']['sessions'].append(_session(cfg))
     write_config(run_dir, cfg)
     return run_dir, cfg
+
+
+# =============================================================================
+# Extension: a new run continuing a completed one from the state before its decay
+# =============================================================================
+
+def extension_config(parent_id: str, epochs: int) -> dict:
+    """
+    The configuration of a new run that continues the completed run `parent_id` from its checkpoint_decay_start.pt
+    (--extend): the parent's settings with `epochs` as the total, without the values a run records at completion, and the
+    parent's identity as `parent_identity` (an earlier ancestor's as `parent_parent_identity`, and so on). Raises before
+    anything is written unless the parent has completed with every file in EXTENSION_START, and unless the new total's decay
+    starts after the checkpoint's epoch.
+
+    Args:
+        parent_id: the completed run's ID
+        epochs:    the new run's total
+    Returns:
+        the configuration, which create_extension gives its identity
+    """
+    parent_dir = VAE_ROOT / parent_id
+    if not (parent_dir / 'vae_config.json').is_file():
+        raise FileNotFoundError(f'no completed VAE {parent_id} to extend: {parent_dir / "vae_config.json"} does not exist')
+    missing = [name for name in EXTENSION_START if not (parent_dir / name).is_file()]
+    if missing:
+        raise FileNotFoundError(f'{parent_dir} lacks {", ".join(missing)}')
+
+    # ---------- The parent's settings, its identities kept apart ----------
+    parent = read_config(parent_dir)
+    ancestry = {f'parent_{key}': parent.pop(key) for key in [k for k in parent if k.endswith('identity')]}
+    cfg = {**ancestry, **parent}
+    first = cfg['training']['decay_start_epoch']                 # the epoch after the checkpoint's: the extension's first
+    for key in COMPLETION_KEYS:
+        del cfg['training'][key]
+    cfg['training']['epochs'] = epochs
+    cfg['latent_statistics'] = None
+
+    # ---------- The decay starts after the checkpoint ----------
+    decay_from = decay_start_epoch(cfg['training'])
+    if decay_from < first:
+        lowest = math.ceil(first / (1 - cfg['training']['decay_share']))
+        raise ValueError(f'with epochs {epochs} the decay starts at epoch {decay_from}, at or before epoch {first - 1} of '
+                         f'{parent_id}\'s checkpoint_decay_start.pt; the lowest total that starts it after is {lowest}')
+    return cfg
+
+
+def create_extension(parent_id: str, cfg: dict, label: str, data_record: dict) -> Path:
+    """
+    Open the run extension_config prepared as a new run derived from its parent (create_run), and start it from the
+    parent's checkpoint_decay_start.pt: that state as checkpoint_last.pt for VAETrainer.resume, the selection starting at
+    its epoch; its weights as model.pt; the parent's history.csv, first_steps.csv and grad_shares.csv up to that epoch; and
+    the parent's train.log as parent_train.log (an ancestor's parent_train.log as parent_parent_train.log, and so on). Raises
+    before anything is written unless the run's data matches the parent's, so the per-epoch draws continue the parent's.
+    The parent is only read.
+
+    Args:
+        parent_id:   the completed run's ID
+        cfg:         extension_config's configuration; completed in place
+        label:       the run's readable name (run_label)
+        data_record: the data section's provenance (vae_data.data_record)
+    Returns:
+        the run directory
+    """
+    parent_dir = VAE_ROOT / parent_id
+    parent = read_config(parent_dir)
+
+    # ---------- Same data as the parent ----------
+    differ = [k for k in ('filters', 'draw', 'counts') if data_record[k] != parent['data'][k]]
+    if data_record['mapping_csv']['md5'] != parent['data']['mapping_csv']['md5']:
+        differ.append('mapping_csv md5')
+    if differ:
+        raise ValueError(f'the data differs from {parent_id}\'s in {", ".join(differ)}; its per-epoch draws would not continue')
+
+    # ---------- The parent's state before its decay ----------
+    ckpt = torch.load(parent_dir / 'checkpoint_decay_start.pt', map_location='cpu', weights_only=True)
+    epoch, history = ckpt['epoch'], ckpt['history']
+    if epoch < 0 or epoch != parent['training']['decay_start_epoch'] - 1 or [r['epoch'] for r in history] != list(range(epoch + 1)):
+        raise ValueError(f'{parent_id}\'s checkpoint_decay_start.pt holds epoch {epoch} and {len(history)} history rows; its '
+                         f'decay starts at epoch {parent["training"]["decay_start_epoch"]}')
+
+    # ---------- The new run, started from that state ----------
+    run_dir = create_run(cfg, label, data_record, debug=cfg['training']['debug_batches'] is not None, derived_from=parent_id)
+    best = {'epoch': epoch, 'val_rec': history[-1]['val_rec']}
+    torch.save({**ckpt, 'epochs': cfg['training']['epochs'], 'best': best}, run_dir / 'checkpoint_last.pt')
+    torch.save(ckpt['model'], run_dir / 'model.pt')
+    steps = (epoch + 1) * parent['training']['steps_per_epoch']
+    _copy_rows(parent_dir / 'history.csv', run_dir / 'history.csv', lambda row: int(row['epoch']) <= epoch)
+    _copy_rows(parent_dir / 'first_steps.csv', run_dir / 'first_steps.csv', lambda row: int(row['step']) < steps)
+    _copy_rows(parent_dir / 'grad_shares.csv', run_dir / 'grad_shares.csv', lambda row: int(row['epoch']) <= epoch)
+    for log in sorted(parent_dir.glob('*train.log')):
+        shutil.copyfile(log, run_dir / f'parent_{log.name}')
+    return run_dir
+
+
+def _copy_rows(src: Path, dst: Path, keep):
+    """Copy a CSV's header and the rows `keep` accepts (each a dict of strings), values unchanged."""
+    with open(src, newline='') as f_in, open(dst, 'w', newline='') as f_out:
+        reader = csv.DictReader(f_in)
+        writer = csv.DictWriter(f_out, fieldnames=reader.fieldnames)
+        writer.writeheader()
+        writer.writerows(row for row in reader if keep(row))
 
 
 def complete_run(run_dir: Path, cfg: dict, state_dict: dict, latent_statistics: dict, splits) -> Path:

@@ -22,8 +22,12 @@
     "encoder_sha256": "890ed993b214e1d02cc4b882c343c2c3dbaa93989eea40e7726fd301bace02a0",
     "_encoder_sha256": "The same over the encoder weights alone.",
     "derived_from": null,
-    "_derived_from": "The ID of the VAE this one was derived from, e.g. by fine-tuning its decoder; null for a VAE trained from scratch."
+    "_derived_from": ["The ID of the VAE this one was derived from: the parent a run started by --extend continues, or a VAE whose decoder it",
+                      "fine-tunes; null for a VAE trained from scratch."]
   },
+
+  "_parent_identity": ["Only in a run started by --extend: the parent's identity, as the parent's vae_config.json holds it, placed after",
+                       "identity. A parent that was itself an extension passes its own parent_identity on as parent_parent_identity, and so on."],
 
   "signal": {
     "_": "Defaults in config/vae_model.json; N derived.",
