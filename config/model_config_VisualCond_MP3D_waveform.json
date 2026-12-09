@@ -12,6 +12,11 @@
   "use_mid_block": true,
   "in_channels": 1,
   "out_channels": 1,
+  "unet_dropout": 0.0,
+
+  "_section_schedule": "Noise Schedule and Training Target",
+  "beta_schedule": "linear",
+  "prediction_type": "epsilon",
 
   "_section_scalar_cond": "Scalar Conditioning MLP",
   "use_cond_encoder": true,

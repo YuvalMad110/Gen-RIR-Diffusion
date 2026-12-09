@@ -11,7 +11,10 @@ error exactly:
 
     x0_hat - x0 = sqrt((1 - alpha_bar_t) / alpha_bar_t) * (eps - eps_hat)
 
-so the noise-prediction error is amplified by the inverse square root of the signal-to-noise ratio. At the top
+so the noise-prediction error is amplified by the inverse square root of the signal-to-noise ratio. That is the
+epsilon form; a v-prediction run reconstructs x0_hat = sqrt(alpha_bar_t) * x_t - sqrt(1 - alpha_bar_t) * v_hat, whose
+error sqrt(1 - alpha_bar_t) * (v - v_hat) carries no amplification. Both run through the trainer's own reconstruction,
+which reads the form from the run's scheduler. At the top
 of the schedule x_t holds no information about x0, the best possible estimate is the dataset mean, and the
 clarity of that mean says nothing about this sample. Somewhere between the two the term stops being
 informative, and the per-sample weight min(SNR(t), gamma) is meant to cover the difference.
@@ -43,6 +46,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from run_train import resolve_edc_loss
+from RIRDiffusionModel import build_noise_scheduler
 from trainer import DiffusionTrainer
 from utils.dataset_utils import build_condition_tensor
 from utils.inference_data_loading import load_pretrained_model
@@ -414,8 +418,7 @@ def main():
     print(f'Holding {len(held)} batches')
 
     # ---------- Sweep the ladder ----------
-    from diffusers import DDPMScheduler
-    scheduler = DDPMScheduler(num_train_timesteps=run_config['model_config']['n_timesteps'])
+    scheduler = build_noise_scheduler(run_config['model_config'])
     settings  = {'form': args.form, 'weight': 1.0, 'min_snr_gamma': 5.0,
                  'min_post_peak_ms': args.min_post_peak_ms, 'energy_floor': args.energy_floor}
     if args.form == 'db':

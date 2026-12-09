@@ -531,6 +531,9 @@ def main():
     args = parse_args()
     with open(Path(args.run_dir) / 'run_config.json') as f:
         run_config = json.load(f)
+    if run_config['model_config']['rir_domain'] == 'latent':
+        raise SystemExit('A latent run has no generated offset to measure: the offset comes from scale_rir and rir_gain, '
+                         'and a latent run uses neither.')
 
     for tag in args.tag:
         print(f'\n---------- {Path(args.run_dir).name} · {tag} ----------')

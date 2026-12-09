@@ -242,7 +242,8 @@ def mark_inputs_modified_during_run(run_dir: str) -> None:
 
 
 def save_run_config(run_dir: str, args, model_config: Dict, ie_config: Optional[Dict], git_hash: str, dataset=None,
-                    started_at: Optional[datetime] = None, dataset_defaults: Optional[Dict] = None, test_dataset=None) -> None:
+                    started_at: Optional[datetime] = None, dataset_defaults: Optional[Dict] = None, test_dataset=None,
+                    autoencoder: Optional[Dict] = None) -> None:
     """
     Save all training settings as a single human-readable JSON for reproducibility.
 
@@ -256,6 +257,7 @@ def save_run_config(run_dir: str, args, model_config: Dict, ie_config: Optional[
     'unscaling' names the inverse of the scaling the targets were trained on: training flattens
     each RIR's decay at the rate its conditioning rt60 implies, so 'condition_rt60' is the
     quantity a generated RIR is un-scaled with, and a run that scaled nothing records 'none'.
+    'autoencoder' is a latent run's VAE, {'id', 'sha256'}, and None for every other run.
     """
     import socket
 
@@ -287,6 +289,7 @@ def save_run_config(run_dir: str, args, model_config: Dict, ie_config: Optional[
         "host": socket.gethostname(),
         "split_id": split_id,
         "unscaling": 'condition_rt60' if saved_args.get('scale_rir') else 'none',
+        "autoencoder": autoencoder,
         "args": saved_args,
         "dataset_defaults": dataset_defaults,
         "model_config": model_config,

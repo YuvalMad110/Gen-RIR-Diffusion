@@ -34,6 +34,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from run_train import resolve_edc_loss
+from RIRDiffusionModel import build_noise_scheduler
 from trainer import DiffusionTrainer
 from utils.dataset_utils import build_condition_tensor
 from utils.inference_data_loading import load_pretrained_model
@@ -178,7 +179,7 @@ def measure_batch(batch, model, source, scheduler, device, src_trgt_dist_cond: b
     noisy_rirs = scheduler.add_noise(rir, noise, timesteps)
 
     noise_pred = model(noisy_rirs, timesteps, condition, images=images)['sample']
-    noise_loss = source._noise_loss(noise_pred, noise, batch)
+    noise_loss = source._noise_loss(noise_pred, noise, batch, rir, timesteps)
     edc_term   = source._edc_term(noise_pred, noisy_rirs, timesteps, batch)
 
     if float(edc_term) == 0.0:
@@ -322,8 +323,7 @@ def main():
     batches = min(args.batches, len(dataloader))
 
     # ---------- Measure ----------
-    from diffusers import DDPMScheduler
-    scheduler = DDPMScheduler(num_train_timesteps=run_config['model_config']['n_timesteps'])
+    scheduler = build_noise_scheduler(run_config['model_config'])
     settings  = {'form': args.form, 'weight': 1.0, 'min_snr_gamma': args.min_snr_gamma, 'snr_power': args.snr_power,
                  'min_post_peak_ms': args.min_post_peak_ms, 'energy_floor': args.energy_floor}
     if args.form == 'db':

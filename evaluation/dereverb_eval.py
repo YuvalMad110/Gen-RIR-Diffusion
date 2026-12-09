@@ -95,12 +95,11 @@ if str(EVAL_DIR) not in sys.path:
 
 # --- Gen-RIR-Diffusion imports -----------------------------------------------
 from utils.inference_data_loading import (
-    load_pretrained_model, data_params_from_run_config,
+    load_pretrained_model, load_domain_converter, data_params_from_run_config,
     build_test_dataloader, _normalize_batch_to_dict,
 )
 from utils.dataset_utils import build_condition_tensor
 from utils.misc import str2bool, get_full_path
-from utils.domain_conversion import DomainConverter
 
 # --- Dereverberation model interface -----------------------------------------
 from evaluation.lib.dereverberation_models import build_dereverb_model, DEREVERB_SR, DereverbModel
@@ -123,7 +122,7 @@ def load_diffusion_model(model_dir: Path, device: torch.device):
     print(f"  Loading diffusion model from:\n    {model_dir}")
     model, run_config = load_pretrained_model(model_dir, device)
     data_info = data_params_from_run_config(run_config)
-    domain_converter = DomainConverter.from_run_config(run_config)
+    domain_converter = load_domain_converter(model_dir, run_config, device)
     domain_converter.check_model(model)
     print(f"  Native SR : {data_info['sr_target']} Hz | "
           f"unscaling : {domain_converter.unscaling}")

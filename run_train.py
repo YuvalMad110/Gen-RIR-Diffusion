@@ -15,14 +15,14 @@ if project_root not in sys.path:
     sys.path.insert(0, project_root)
 from data.soundspaces import DATASET_DEFAULTS, create_soundspaces_datasets
 from data.dataset_collate_fn import scale_collate_fn
-from RIRDiffusionModel import RIRDiffusionModel
+from RIRDiffusionModel import RIRDiffusionModel, build_noise_scheduler, check_required_keys
 from image_encoder import ImageEncoder
-from diffusers import DDPMScheduler
 from trainer import DiffusionTrainer
 from utils.misc import str2bool, filter_threshold, get_git_hash, build_run_header, get_full_path, get_timestamped_logdir
 from utils.epoch_subset_sampler import EpochSubsetSampler
 from utils.io_utils import save_run_config, save_split_identities, mark_inputs_modified_during_run
-from utils.domain_conversion import DomainConverter
+from utils.domain_conversion import DomainConverter, check_vae_signal
+from vae.vae_handler import VAE_ROOT, check_precision, load_vae
 
 _DEFAULT_CFG     = 'model_config_VisualCond_MP3D.json'
 
@@ -80,6 +80,12 @@ def parse_args():
     parser.add_argument('--patience', type=int, default=0, help='Stop after this many epochs without a better eval loss (0 disables)')
     parser.add_argument('--eval-freq', type=int, default=1, help='Evaluate every N epochs')
     parser.add_argument('--use-eval', type=str2bool, default=True, help='Use evaluation dataset during training')
+    parser.add_argument('--warmup-steps', type=int, default=0, help='Optimizer steps of linear learning-rate warmup; 0 is none')
+    parser.add_argument('--grad-clip', type=float, default=None, help='Clip the gradients to this total norm; None is no clipping')
+    parser.add_argument('--ema-decay', type=float, default=None,
+                        help='Keep an EMA of the weights at this decay, used for evaluation, selection and the saved state_dict; None is no EMA')
+    parser.add_argument('--fixed-val-draws', type=str2bool, default=False,
+                        help='Evaluate on the same noise and timesteps every epoch, the eval loader unshuffled')
 
     # Audio / spectrogram — all four default to the scene dataset's values
     parser.add_argument('--sr-target', type=int, default=None, help='Target sampling rate')
@@ -134,6 +140,12 @@ def parse_args():
         parser.error(f'--scale-exponent must be positive, got {args.scale_exponent}.')
     if args.eval_freq > args.epochs:
         parser.error(f'--eval-freq {args.eval_freq} over --epochs {args.epochs} never runs an evaluation pass.')
+    if args.warmup_steps < 0:
+        parser.error(f'--warmup-steps must be 0 or more, got {args.warmup_steps}.')
+    if args.grad_clip is not None and not args.grad_clip > 0:
+        parser.error(f'--grad-clip must be positive, got {args.grad_clip}.')
+    if args.ema_decay is not None and not 0 < args.ema_decay < 1:
+        parser.error(f'--ema-decay must lie in (0, 1), got {args.ema_decay}.')
     return args
 
 
@@ -142,7 +154,7 @@ def parse_args():
 # =============================================================================
 
 # The signal the model diffuses on; sets the UNet's channel count and sample_size
-RIR_DOMAINS = ('spectrogram', 'waveform')
+RIR_DOMAINS = ('spectrogram', 'waveform', 'latent')
 
 
 def load_model_config(config_path, use_rt60_condition=False):
@@ -150,10 +162,15 @@ def load_model_config(config_path, use_rt60_condition=False):
 
     Pops image_encoder_config into ie_config, converts image_size to tuple, and pops the keys the
     RIRDiffusionModel constructor does not accept: src_trgt_dist_cond (consumed here to compute
-    input_cond_dim), the signal representation, and the loss term settings.
+    input_cond_dim), the signal representation, the latent settings and the loss term settings.
+
+    A latent config names its VAE (autoencoder) and s_c's threshold (latent_min_std), sets rir_gain
+    to null, leaves in_channels and out_channels to the VAE, and carries no rt60_binary weighting,
+    c50_loss or edc_loss; any other config sets neither latent key.
 
     Returns:
-        (model_config, ie_config, src_trgt_dist_cond, rir_domain, rir_gain, loss_weighting, c50_loss, edc_loss)
+        (model_config, ie_config, src_trgt_dist_cond, rir_domain, rir_gain, loss_weighting, c50_loss, edc_loss,
+         autoencoder, latent_min_std)
     """
     if not os.path.exists(config_path):
         raise FileNotFoundError(f"Model configuration file not found: {config_path}")
@@ -161,13 +178,29 @@ def load_model_config(config_path, use_rt60_condition=False):
         model_config = json.load(f)
     # Strip comment keys (any key starting with "_" is treated as a comment)
     model_config = {k: v for k, v in model_config.items() if not k.startswith('_')}
+    check_required_keys(model_config, config_path)
     rir_domain = model_config.pop('rir_domain')
     if rir_domain not in RIR_DOMAINS:
         raise ValueError(f"Unknown rir_domain '{rir_domain}'; expected one of {sorted(RIR_DOMAINS)}")
+    latent = rir_domain == 'latent'
+
+    # ---------- Latent settings: the VAE's ID and s_c's threshold, read by the latent branch alone ----------
+    autoencoder    = model_config.pop('autoencoder', None)
+    latent_min_std = model_config.pop('latent_min_std', None)
+    if latent and (autoencoder is None or latent_min_std is None):
+        raise ValueError(f"a latent config needs 'autoencoder' and 'latent_min_std'; got {autoencoder}, {latent_min_std}")
+    if not latent and (autoencoder is not None or latent_min_std is not None):
+        raise ValueError(f"'autoencoder' and 'latent_min_std' belong to latent configs; rir_domain is '{rir_domain}'")
+    if latent and ({'in_channels', 'out_channels'} & set(model_config)):
+        raise ValueError("a latent config leaves in_channels and out_channels to the VAE's C; remove them")
+
     # x_0 is multiplied by this before noising and divided by it after denoising, so the schedule
-    # sees a standard deviation near 1; 1.0 leaves the amplitude as the collate produced it
+    # sees a standard deviation near 1; 1.0 leaves the amplitude as the collate produced it.
+    # The latent is normalised per channel instead, and records it as null
     rir_gain = model_config.pop('rir_gain')
-    if not rir_gain > 0:
+    if latent and rir_gain is not None:
+        raise ValueError(f"a latent config sets rir_gain to null, got {rir_gain}")
+    if not latent and not rir_gain > 0:
         raise ValueError(f"rir_gain must be positive, got {rir_gain}")
     # input_cond_dim: base 9-dim + 1 for RT60 if enabled; +1 if src_trgt_dist_cond
     src_trgt_dist_cond = model_config.pop('src_trgt_dist_cond')
@@ -180,8 +213,24 @@ def load_model_config(config_path, use_rt60_condition=False):
     if loss_weighting is not None and loss_weighting.get('method') == 'rt60_binary' and not use_rt60_condition:
         raise ValueError("loss_weighting 'rt60_binary' requires use_rt60_condition=True (batch['rt60'] must be present)")
     c50_loss = resolve_c50_loss(model_config.pop('c50_loss', None))
-    edc_loss = resolve_edc_loss(model_config.pop('edc_loss', None))
-    return model_config, ie_config, src_trgt_dist_cond, rir_domain, rir_gain, loss_weighting, c50_loss, edc_loss
+    edc_loss = model_config.pop('edc_loss', None)
+    # The EDC_LOSS_DEFAULTS weights were measured against the epsilon loss of the linear schedule; any other
+    # schedule or target changes the noise loss's gradient, and so the weight
+    schedule, target = model_config['beta_schedule'], model_config['prediction_type']
+    if (schedule, target) != ('linear', 'epsilon') and edc_loss is not None and 'weight' not in edc_loss:
+        raise ValueError(f"edc_loss gives no 'weight', and its default weights hold only for beta_schedule 'linear' with "
+                         f"prediction_type 'epsilon', where they were measured; this config uses '{schedule}' with "
+                         f"'{target}'. Measure the weight with debug/edc_weight_probe.py on a model trained with them.")
+    edc_loss = resolve_edc_loss(edc_loss)
+
+    # rt60_binary masks frames on the waveform's time axis, not the latent's; the acoustic terms wait for the decoder
+    # inside the training step
+    if latent and loss_weighting is not None and loss_weighting.get('method') == 'rt60_binary':
+        raise ValueError("loss_weighting 'rt60_binary' is not defined on the latent's frame axis")
+    if latent and (c50_loss is not None or edc_loss is not None):
+        raise ValueError("c50_loss and edc_loss are not implemented in latent mode; set both to null")
+    return (model_config, ie_config, src_trgt_dist_cond, rir_domain, rir_gain, loss_weighting, c50_loss, edc_loss,
+            autoencoder, latent_min_std)
 
 
 # ---------- Clarity term ----------
@@ -248,6 +297,21 @@ def resolve_edc_loss(edc_loss):
     return resolved
 
 
+# ---------- Autoencoder of a latent run ----------
+def load_autoencoder(vae_id, sr, n_samples, device) -> tuple:
+    """A latent run's VAE from outputs/vae/<vae_id>/, frozen on device, after checking the process runs in TF32.
+
+    Raises unless the VAE was trained at sample rate sr on RIRs of n_samples samples.
+
+    Returns:
+        (VAE in eval mode with requires_grad off, its vae_config)
+    """
+    check_precision('tf32')
+    vae, vae_config = load_vae(vae_id, device=device)
+    check_vae_signal(vae_config, sr, n_samples)
+    return vae.requires_grad_(False), vae_config
+
+
 # =============================================================================
 # Diagnostics
 # =============================================================================
@@ -285,7 +349,8 @@ def make_dataloader(dataset, args, collate_fn, split: str) -> DataLoader:
 
     With --nSamples, training draws nSamples new random rows each epoch (EpochSubsetSampler). Eval keeps one random
     subset, drawn once at random_seed, of the size nSamples implies at the split ratios and at least one batch; it is
-    drawn rather than cut from the front because rows are grouped by room.
+    drawn rather than cut from the front because rows are grouped by room. It is shuffled unless --fixed-val-draws, which
+    needs the same order every evaluation.
     """
     loader_kwargs = dict(batch_size=args.batch_size, num_workers=args.workers, collate_fn=collate_fn,
                          pin_memory=torch.cuda.is_available())
@@ -305,7 +370,7 @@ def make_dataloader(dataset, args, collate_fn, split: str) -> DataLoader:
         if n_eval < len(dataset):
             generator = torch.Generator().manual_seed(args.random_seed)
             dataset = Subset(dataset, torch.randperm(len(dataset), generator=generator)[:n_eval].tolist())
-    return DataLoader(dataset, shuffle=True, drop_last=False, **loader_kwargs)
+    return DataLoader(dataset, shuffle=not args.fixed_val_draws, drop_last=False, **loader_kwargs)
 
 
 def get_sample_size(dataloader, rir_domain, n_fft, hop_length):
@@ -343,11 +408,17 @@ def create_run_dir(accelerator) -> str:
     return run_dir
 
 
-def write_run_record(run_dir, args, model, ie_config, git_hash, datasets, started_at) -> None:
-    """Write what defines the run, before training starts: run_config.json, the split identities and configs/."""
+def write_run_record(run_dir, args, model, ie_config, git_hash, datasets, started_at, vae_config=None) -> None:
+    """Write what defines the run, before training starts: run_config.json, the split identities and configs/.
+
+    A latent run (vae_config given) also records its VAE's id and sha256 in run_config.json and copies the VAE into the
+    run, configs/vae_config.json and <run>/<VAE ID>.pt, the copy inference loads.
+    """
     train_dataset, _, test_dataset = datasets
+    identity = vae_config['identity'] if vae_config is not None else None
+    autoencoder = {'id': identity['id'], 'sha256': identity['sha256']} if identity else None
     save_run_config(run_dir, args, model.config, ie_config, git_hash, train_dataset, started_at,
-                    DATASET_DEFAULTS[args.scene_dataset], test_dataset=test_dataset)
+                    DATASET_DEFAULTS[args.scene_dataset], test_dataset=test_dataset, autoencoder=autoencoder)
     save_split_identities(run_dir, datasets)
 
     configs_dir = os.path.join(run_dir, 'configs')
@@ -357,11 +428,19 @@ def write_run_record(run_dir, args, model, ie_config, git_hash, datasets, starte
     if args.room_overview_config is not None:
         shutil.copy(args.room_overview_config, os.path.join(configs_dir, 'room_overview_config.json'))
 
+    if identity is not None:
+        vae_dir = VAE_ROOT / identity['id']
+        shutil.copy(vae_dir / 'vae_config.json', os.path.join(configs_dir, 'vae_config.json'))
+        shutil.copy(vae_dir / 'model.pt', os.path.join(run_dir, f"{identity['id']}.pt"))
 
-def build_domain_converter(run_dir, model) -> DomainConverter:
-    """The run's DomainConverter, read from the run_config.json just written, checked against the model."""
+
+def build_domain_converter(run_dir, model, autoencoder=None) -> DomainConverter:
+    """The run's DomainConverter, read from the run_config.json just written, checked against the model.
+
+    autoencoder is a latent run's (VAE, vae_config), as load_autoencoder returns them; None otherwise.
+    """
     with open(os.path.join(run_dir, 'run_config.json')) as f:
-        domain_converter = DomainConverter.from_run_config(json.load(f))
+        domain_converter = DomainConverter.from_run_config(json.load(f), autoencoder=autoencoder)
     domain_converter.check_model(model)
     return domain_converter
 
@@ -451,8 +530,18 @@ def main():
 
     # ---------- Model config ----------
     args.model_config = str(get_full_path(args.model_config, "config"))
-    (model_config, ie_config, src_trgt_dist_cond, rir_domain, rir_gain,
-     loss_weighting, c50_loss, edc_loss) = load_model_config(args.model_config, args.use_rt60_condition)
+    (model_config, ie_config, src_trgt_dist_cond, rir_domain, rir_gain, loss_weighting, c50_loss, edc_loss,
+     vae_id, latent_min_std) = load_model_config(args.model_config, args.use_rt60_condition)
+
+    # ---------- Latent: the VAE and the shape it sets, before the datasets load ----------
+    autoencoder, sample_size = None, None
+    if rir_domain == 'latent':
+        # No decay scaling and no STFT in latent mode; recorded as None in run_config.json
+        args.scale_rir = args.scale_exponent = args.n_fft = args.hop_length = None
+        autoencoder = load_autoencoder(vae_id, args.sr_target, int(args.sr_target * args.sample_max_sec), device)
+        latent = autoencoder[1]['latent']
+        model_config.update(in_channels=latent['C'], out_channels=latent['C'])
+        sample_size = torch.Size([1, latent['T_prime']])
 
     # ---------- Load datasets ----------
     print("\n----------- Loading datasets... -----------\n")
@@ -483,7 +572,8 @@ def main():
     train_dataloader = make_dataloader(train_dataset, args, collate_fn, 'train')
     eval_dataloader  = make_dataloader(eval_dataset, args, collate_fn, 'eval')
 
-    sample_size = get_sample_size(train_dataloader, rir_domain, args.n_fft, args.hop_length)
+    if sample_size is None:
+        sample_size = get_sample_size(train_dataloader, rir_domain, args.n_fft, args.hop_length)
     run_header = build_run_header(args, ie_config, git_hash, model_config, sample_size)
     print(f"\nxxxxxxx\nDataloader splits: {len(train_dataloader)} - {len(eval_dataloader)}\nxxxxxxx\n")
 
@@ -507,13 +597,14 @@ def main():
     model.config['src_trgt_dist_cond'] = src_trgt_dist_cond
     model.config['rir_domain'] = rir_domain
     model.config['rir_gain'] = rir_gain
+    model.config['latent_min_std'] = latent_min_std
     model.config['loss_weighting'] = loss_weighting
     model.config['c50_loss'] = c50_loss
     model.config['edc_loss'] = edc_loss
     print("\n---------- Initialized model ----------\n")
     
     # Scheduler
-    noise_scheduler = DDPMScheduler(num_train_timesteps=args.n_timesteps)
+    noise_scheduler = build_noise_scheduler(model.config)
     # Optimizer
     optimizer = torch.optim.AdamW(model.get_model_params(), lr=args.lr)
     # Accelerator
@@ -522,9 +613,10 @@ def main():
     # ---------- Run folder and record; the domain converter is read back from the record ----------
     run_dir = create_run_dir(accelerator)
     if accelerator.is_main_process:
-        write_run_record(run_dir, args, model, ie_config, git_hash, (train_dataset, eval_dataset, test_dataset), started_at)
+        write_run_record(run_dir, args, model, ie_config, git_hash, (train_dataset, eval_dataset, test_dataset), started_at,
+                         vae_config=autoencoder[1] if autoencoder else None)
     accelerator.wait_for_everyone()
-    domain_converter = build_domain_converter(run_dir, model)
+    domain_converter = build_domain_converter(run_dir, model, autoencoder)
 
     # Trainer
     trainer = DiffusionTrainer(
@@ -545,6 +637,11 @@ def main():
         loss_weighting=loss_weighting,
         c50_loss=c50_loss,
         edc_loss=edc_loss,
+        warmup_steps=args.warmup_steps,
+        grad_clip=args.grad_clip,
+        ema_decay=args.ema_decay,
+        fixed_val_draws=args.fixed_val_draws,
+        random_seed=args.random_seed,
     )
 
     # ---------- Train ----------

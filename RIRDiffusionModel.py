@@ -26,6 +26,36 @@ from typing import List, Tuple, Optional, Union
 #     - use RT60(freq)
 
 
+# What the UNet's output estimates; each form has its own clean-signal reconstruction in the trainer
+PREDICTION_TYPES = ('epsilon', 'v_prediction')
+
+# Model-config keys every model must state, with no default: they set the training target and the network
+REQUIRED_CONFIG_KEYS = ('beta_schedule', 'prediction_type', 'unet_dropout')
+
+
+def check_required_keys(model_config: dict, source: str) -> None:
+    """Raise unless model_config carries every key of REQUIRED_CONFIG_KEYS; source names where it was read from."""
+    missing = [key for key in REQUIRED_CONFIG_KEYS if key not in model_config]
+    if missing:
+        raise KeyError(f"{source} lacks required model-config keys {missing}; saved runs receive them from "
+                       f"debug/migrate_saved_runs.py")
+
+
+def build_noise_scheduler(model_config: dict, scheduler_class=DDPMScheduler, **kwargs):
+    """A scheduler on the model's noise schedule and prediction target.
+
+    Args:
+        model_config:    The model's config, carrying n_timesteps, beta_schedule and prediction_type
+        scheduler_class: DDPMScheduler for training and DDPM sampling, DDIMScheduler for DDIM sampling
+        kwargs:          Further scheduler settings, such as clip_sample
+
+    Returns:
+        The scheduler instance.
+    """
+    return scheduler_class(num_train_timesteps=model_config['n_timesteps'], beta_schedule=model_config['beta_schedule'],
+                           prediction_type=model_config['prediction_type'], **kwargs)
+
+
 class FusionBlock(nn.Module):
     """
     Optional cross-attention fusion between the scalar conditioning token and
@@ -109,7 +139,12 @@ class RIRDiffusionModel(torch.nn.Module):
                  guidance_dropout_prob: float = 0.1,
                  # Model I/O parameters
                  in_channels: int = 2,
-                 out_channels: int = 2):
+                 out_channels: int = 2,
+                 *,
+                 # Noise schedule, training target and UNet regularisation
+                 beta_schedule: str,
+                 prediction_type: str,
+                 unet_dropout: float):
         """
         Args:
             device:        Device to run the model on
@@ -154,8 +189,15 @@ class RIRDiffusionModel(torch.nn.Module):
             I/O parameters:
             in_channels:  Number of input channels
             out_channels: Number of output channels
+
+            Schedule and target (required):
+            beta_schedule:   The diffusers beta schedule: 'linear' or 'squaredcos_cap_v2' (cosine)
+            prediction_type: What the UNet estimates: 'epsilon' (the noise) or 'v_prediction' (the velocity)
+            unet_dropout:    Dropout inside the UNet's ResNet blocks, apart from guidance's conditioning dropout
         """
         super().__init__()
+        if prediction_type not in PREDICTION_TYPES:
+            raise ValueError(f"prediction_type '{prediction_type}' is not one of {PREDICTION_TYPES}")
 
         # -------- Config --------
         self.device = device
@@ -228,7 +270,8 @@ class RIRDiffusionModel(torch.nn.Module):
             up_block_types=tuple(up_block_types),
             mid_block_type=mid_block_type,
             attention_head_dim=attention_head_dim,
-            norm_num_groups=norm_num_groups
+            norm_num_groups=norm_num_groups,
+            dropout=unet_dropout
         ).to(self.device)
         
         # Store configuration for reference
@@ -252,6 +295,9 @@ class RIRDiffusionModel(torch.nn.Module):
             'guidance_dropout_prob': guidance_dropout_prob,
             'in_channels': in_channels,
             'out_channels': out_channels,
+            'beta_schedule': beta_schedule,
+            'prediction_type': prediction_type,
+            'unet_dropout': unet_dropout,
             'cross_attention_dim': cross_attention_dim,
             'down_block_types': down_block_types,
             'up_block_types': up_block_types,
@@ -265,12 +311,13 @@ class RIRDiffusionModel(torch.nn.Module):
         'block_out_channels', 'layers_per_block', 'use_cross_attention',
         'attention_head_dim', 'norm_num_groups', 'use_mid_block', 'use_cond_encoder',
         'encoder_hidden_dims', 'input_cond_dim', 'image_fusion', 'fusion_enable', 'pos_encoder_cfg', 'guidance_enabled',
-        'guidance_dropout_prob', 'in_channels', 'out_channels'
+        'guidance_dropout_prob', 'in_channels', 'out_channels', *REQUIRED_CONFIG_KEYS
     }
 
     @classmethod
     def init_from_config(cls, model_config, device, image_encoder=None):
-        """Create an instance from a model_config dict, removing non-__init__ keys."""
+        """Create an instance from a model_config dict, removing non-__init__ keys. Raises when a required key is missing."""
+        check_required_keys(model_config, 'model_config')
         params = {k: v for k, v in model_config.items() if k in cls._CONSTRUCTOR_KEYS}
         return cls(device=device, image_encoder=image_encoder, **params)
 
@@ -467,11 +514,9 @@ class RIRDiffusionModel(torch.nn.Module):
         elif num_inference_steps < self.n_timesteps:
             use_ddim = True  # Force DDIM for fewer steps
 
-        # Set up inference scheduler
-        if use_ddim:
-            inference_scheduler = DDIMScheduler(num_train_timesteps=self.n_timesteps, clip_sample=clip_sample)
-        else:
-            inference_scheduler = DDPMScheduler(num_train_timesteps=self.n_timesteps, clip_sample=clip_sample)
+        # Set up inference scheduler, on the schedule and target the model trained with
+        inference_scheduler = build_noise_scheduler(self.config, DDIMScheduler if use_ddim else DDPMScheduler,
+                                                    clip_sample=clip_sample)
         inference_scheduler.set_timesteps(num_inference_steps)
 
         for t in tqdm(inference_scheduler.timesteps, desc="Generating", disable=not verbose):

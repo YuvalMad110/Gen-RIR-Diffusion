@@ -38,8 +38,7 @@ from evaluation.lib.generation_utils import (effective_sampler, generation_dir, 
                                              inspect_existing, save_generations)
 from utils.dataset_utils import build_condition_tensor
 from utils.inference_data_loading import (build_test_dataloader, data_params_from_run_config,
-                                          load_pretrained_model)
-from utils.domain_conversion import DomainConverter
+                                          load_domain_converter, load_pretrained_model)
 from utils.misc import get_full_path
 
 
@@ -235,7 +234,7 @@ def main():
 
     # ---------- Load the model and the split it was trained against ----------
     model, run_config = load_pretrained_model(args.run_dir, device)
-    domain_converter = DomainConverter.from_run_config(run_config)
+    domain_converter = load_domain_converter(args.run_dir, run_config, device)
     domain_converter.check_model(model)
     test_dataset = build_reference_dataset(run_config)
     split_id, _ = resolve_split_id(run_config, test_dataset)

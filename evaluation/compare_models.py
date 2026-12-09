@@ -36,9 +36,8 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from utils.domain_conversion import DomainConverter
 from utils.inference_data_loading import (
-    load_pretrained_model, data_params_from_run_config,
+    load_pretrained_model, load_domain_converter, data_params_from_run_config,
     build_test_dataloader,
 )
 from utils.dataset_utils import build_condition_tensor
@@ -533,8 +532,8 @@ def main():
     src_trgt_dist_cond_2 = run_config_2['model_config']['src_trgt_dist_cond']
 
     # Each model converts its output with its own run's settings
-    domain_converter_1 = DomainConverter.from_run_config(run_config_1)
-    domain_converter_2 = DomainConverter.from_run_config(run_config_2)
+    domain_converter_1 = load_domain_converter(model_1_dir, run_config_1, device)
+    domain_converter_2 = load_domain_converter(model_2_dir, run_config_2, device)
     domain_converter_1.check_model(model_1)
     domain_converter_2.check_model(model_2)
 

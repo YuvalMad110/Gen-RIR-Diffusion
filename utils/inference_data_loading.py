@@ -3,6 +3,7 @@ Data loading utilities for RIR inference.
 
 Functions:
 - load_pretrained_model: Load model from a run directory (has run_config.json).
+- load_domain_converter: The run's DomainConverter, with its VAE copy for a latent run.
 - data_params_from_run_config: Extract a data_params dict from run_config['args'].
 - build_test_dataloader: Build the test-split DataLoader from run_config.
 """
@@ -73,6 +74,29 @@ def load_pretrained_model(run_dir: str, device: torch.device):
         print(f"  Guidance: enabled={model.guidance_enabled}, dropout={model.guidance_dropout_prob}")
 
     return model, run_config
+
+
+def load_domain_converter(run_dir: str, run_config: Dict, device: torch.device):
+    """The run's DomainConverter. A latent run first has its precision checked (TF32, before any data loads), then its
+    own copy of the VAE loaded, hash-checked and frozen on `device`.
+
+    Args:
+        run_dir:    The run directory, holding the VAE copy of a latent run
+        run_config: The run's run_config.json
+        device:     Where the VAE runs
+
+    Returns:
+        The DomainConverter built by DomainConverter.from_run_config.
+    """
+    from utils.domain_conversion import DomainConverter
+
+    autoencoder = None
+    if run_config['model_config']['rir_domain'] == 'latent':
+        from vae.vae_handler import check_precision, load_vae
+        check_precision('tf32')
+        vae, vae_config = load_vae(run_config['autoencoder']['id'], device=device, run_dir=run_dir)
+        autoencoder = (vae.requires_grad_(False), vae_config)
+    return DomainConverter.from_run_config(run_config, autoencoder=autoencoder)
 
 
 def data_params_from_run_config(run_config: Dict) -> Dict:

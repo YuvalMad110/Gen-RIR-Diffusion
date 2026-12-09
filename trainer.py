@@ -3,15 +3,18 @@ import math
 import time
 import datetime
 import logging
+import contextlib
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from torch.amp import autocast, GradScaler
+from torch.optim.lr_scheduler import LambdaLR
 from utils.misc import save_metric, plot_signals
 from utils.signal_proc import batch_c50, batch_edc_error
 from utils.dataset_utils import build_condition_tensor
 from tqdm import tqdm
 from diffusers import DDPMScheduler
+from diffusers.training_utils import EMAModel
 
 # ToDo:
 #     - use UNet2DConditionModel with the block_out_channels=(32, 64, 128, 128) (duplicate first/last block from up_block_types and down_block_types)
@@ -38,11 +41,22 @@ class DiffusionTrainer():
                  loss_weighting=None,
                  c50_loss=None,
                  edc_loss=None,
-                 patience=15):
+                 patience=15,
+                 warmup_steps=0,
+                 grad_clip=None,
+                 ema_decay=None,
+                 fixed_val_draws=False,
+                 random_seed=42):
         """
         Args:
             logdir:           The run folder, created by run_train; the model and the plots are written there
             domain_converter: The run's DomainConverter: waveform <-> model signal, and the sample rate
+            warmup_steps:     Optimizer steps of linear learning-rate warmup, lr_k = lr * min(1, (k + 1) / warmup_steps); 0 is none
+            grad_clip:        Total gradient norm the trainable parameters are clipped to before each step; None is no clipping
+            ema_decay:        Maximum decay of an EMA of the trainable weights, which evaluation and the checkpoint's
+                              state_dict use; None keeps no EMA
+            fixed_val_draws:  Evaluation draws its noise and timesteps from a generator seeded at random_seed at the start of
+                              each evaluation, so every evaluation sees the same draws; the caller keeps the loader unshuffled
         """
         # -------- Cfg --------
         self.model = model
@@ -66,6 +80,18 @@ class DiffusionTrainer():
         # Setup Accelerator for DDP/AMP
         self.accelerator = accelerator
 
+        # -------- Training recipe --------
+        self.trainable_params = model.get_model_params()   # the same Parameter objects after accelerator.prepare
+        self.grad_clip = grad_clip
+        self.fixed_val_draws = fixed_val_draws
+        self.random_seed = random_seed
+        self.step = 0                                       # optimizer steps taken
+        # Built on the raw optimizer and stepped here after each optimizer step, not through the accelerator
+        self.lr_scheduler = LambdaLR(optimizer, lambda k: min(1.0, (k + 1) / warmup_steps)) if warmup_steps else None
+        # Decay at the k-th update: 0 at k = 0, then min((1 + k) / (10 + k), ema_decay)
+        self.ema = EMAModel(self.trainable_params, decay=ema_decay, use_ema_warmup=False) if ema_decay else None
+        self.scaler = None
+
 
     def train(self, train_dataloader: DataLoader, eval_dataloader: DataLoader = None):
         """
@@ -73,7 +99,7 @@ class DiffusionTrainer():
         """
         # ============= train setup =============
         self.model.train()
-        scaler = GradScaler() if self.use_amp else None
+        self.scaler = GradScaler() if self.use_amp else None
         losses_per_epoch = {'train_loss': [], 'train_norm_loss': [], 'eval_loss': [], 'eval_norm_loss': []}
         cur_epoch_losses = {'train_loss': 0, 'train_norm_loss': 0,'eval_loss': 0,'eval_norm_loss': 0}
         best_loss = float('inf')
@@ -96,7 +122,7 @@ class DiffusionTrainer():
                 train_dataloader.sampler.set_epoch(epoch)
 
             # ---------- TRAINING ----------
-            cur_epoch_losses['train_loss'], cur_epoch_losses['train_norm_loss'] = self._training_epoch(train_dataloader, epoch, scaler)
+            cur_epoch_losses['train_loss'], cur_epoch_losses['train_norm_loss'] = self._training_epoch(train_dataloader, epoch)
 
             # ---------- EVALUATION ----------
             cur_epoch_losses['eval_loss'], cur_epoch_losses['eval_norm_loss']= self._evaluation_epoch(eval_dataloader, epoch)
@@ -135,7 +161,7 @@ class DiffusionTrainer():
             f"{_P}[Sizes]       Train: {len(train_dataloader.dataset)} ({len(train_dataloader)} batches) | Val: {len(eval_dataloader.dataset)}\n\n"
         )
 
-    def _training_epoch(self, train_dataloader, epoch, scaler):
+    def _training_epoch(self, train_dataloader, epoch):
         """Complete training epoch"""
         self.model.train()
         epoch_loss = 0.0
@@ -143,7 +169,7 @@ class DiffusionTrainer():
         progress_bar = tqdm(train_dataloader, desc=f"Epoch {epoch+1}/{self.epochs} [Train]")
 
         for step, batch in enumerate(progress_bar):
-            loss_value, norm_loss_value = self._forward_step(batch, training=True, scaler=scaler)
+            loss_value, norm_loss_value = self._forward_step(batch, training=True)
             self._assert_finite_loss(loss_value, epoch, step, batch)
             if self.accelerator.is_main_process:
                 epoch_loss      += loss_value
@@ -163,16 +189,17 @@ class DiffusionTrainer():
         raise RuntimeError(msg)
 
     def _evaluation_epoch(self, eval_dataloader, epoch):
-        """Complete evaluation epoch"""
+        """Complete evaluation epoch, with the EMA weights when the run keeps an EMA"""
         if (epoch + 1) % self.eval_freq == 0:
             epoch_loss = 0.0
             epoch_norm_loss = 0.0
             self.model.eval()
             progress_bar = tqdm(eval_dataloader, desc=f"Epoch {epoch+1}/{self.epochs} [Eval]")
+            generator = torch.Generator(device=self.device).manual_seed(self.random_seed) if self.fixed_val_draws else None
 
-            with torch.no_grad():
+            with torch.no_grad(), self._ema_weights():
                 for batch in progress_bar:
-                    loss_value, norm_loss_value = self._forward_step(batch, training=False)
+                    loss_value, norm_loss_value = self._forward_step(batch, training=False, generator=generator)
                     if self.accelerator.is_main_process:
                         epoch_loss      += loss_value
                         epoch_norm_loss += norm_loss_value
@@ -181,48 +208,73 @@ class DiffusionTrainer():
 
         return epoch_loss, epoch_norm_loss
 
-    def _compute_loss(self, noise_pred, noise, batch, noisy_rirs, timesteps):
+    @contextlib.contextmanager
+    def _ema_weights(self):
+        """Inside the block the trainable parameters hold the EMA weights; the raw weights return on exit. A no-op without an EMA."""
+        if self.ema is None:
+            yield
+            return
+        self.ema.store(self.trainable_params)
+        self.ema.copy_to(self.trainable_params)
+        try:
+            yield
+        finally:
+            self.ema.restore(self.trainable_params)
+
+    def _compute_loss(self, model_output, noise, batch, noisy_rirs, timesteps, x0):
         """The training objective: the noise loss, plus whichever of the clarity and decay-curve
         terms are configured.
 
         Args:
-            noise_pred: Predicted noise [batch, 1, 1, time] or [batch, 2, freq, frame]
-            noise:      The noise that was added, same shape as noise_pred
-            batch:      The collated batch
-            noisy_rirs: The model input the prediction was made from, same shape as noise_pred
-            timesteps:  Diffusion timestep per sample [batch]
+            model_output: The UNet's estimate of the noise or the velocity [batch, C, H, W]
+            noise:        The noise that was added, same shape as model_output
+            batch:        The collated batch
+            noisy_rirs:   The model input the estimate was made from, same shape as model_output
+            timesteps:    Diffusion timestep per sample [batch]
+            x0:           The clean model signal the noise was added to, same shape as model_output
 
         Returns:
             The scalar the backward pass runs on.
         """
-        loss = self._noise_loss(noise_pred, noise, batch)
+        loss = self._noise_loss(model_output, noise, batch, x0, timesteps)
         if self.c50_loss is not None:
-            loss = loss + self.c50_loss['weight'] * self._c50_term(noise_pred, noisy_rirs, timesteps, batch)
+            loss = loss + self.c50_loss['weight'] * self._c50_term(model_output, noisy_rirs, timesteps, batch)
         if self.edc_loss is not None:
-            loss = loss + self.edc_loss['weight'] * self._edc_term(noise_pred, noisy_rirs, timesteps, batch)
+            loss = loss + self.edc_loss['weight'] * self._edc_term(model_output, noisy_rirs, timesteps, batch)
         return loss
 
-    def _denoised_waveforms(self, noise_pred, noisy_rirs, timesteps, batch):
-        """The waveform the noise estimate implies and the batch's own, at their natural decay.
+    def _denoised_waveforms(self, model_output, noisy_rirs, timesteps, batch):
+        """The waveform the model's estimate implies and the batch's own, at their natural decay.
 
-        The prediction is the clean model signal the noise estimate implies, converted back to a
-        natural waveform by the run's DomainConverter. The reference is the batch's own waveform.
+        The prediction is the clean model signal x0_hat the estimate implies, in the form the scheduler's
+        prediction_type names, converted back to a natural waveform by the run's DomainConverter:
+
+            epsilon:       x0_hat = (x_t - sqrt(1 - a_t) * eps_hat) / sqrt(a_t)
+            v_prediction:  x0_hat = sqrt(a_t) * x_t - sqrt(1 - a_t) * v_hat
+
+        The reference is the batch's own waveform.
 
         Args:
-            noise_pred: Predicted noise [batch, 1, 1, time] or [batch, 2, freq, frame]
-            noisy_rirs: The model input the prediction was made from, same shape as noise_pred
-            timesteps:  Diffusion timestep per sample [batch]
-            batch:      The collated batch, supplying 'rir' and, when scaling, 'rt60'
+            model_output: The UNet's estimate of the noise or the velocity [batch, C, F, T]
+            noisy_rirs:   The model input the estimate was made from, same shape as model_output
+            timesteps:    Diffusion timestep per sample [batch]
+            batch:        The collated batch, supplying 'rir' and, when scaling, 'rt60'
 
         Returns:
             (predicted, reference, alphas): the two waveforms [batch, time] and the scheduler's
             cumulative signal coefficient at each sample's timestep [batch].
         """
-        device = noise_pred.device
+        device = model_output.device
         alphas = self.noise_scheduler.alphas_cumprod.to(device)[timesteps]         # [batch]
 
-        shaped    = alphas.view(-1, 1, 1, 1)
-        denoised  = (noisy_rirs.float() - (1 - shaped).sqrt() * noise_pred.float()) / shaped.sqrt()
+        signal, noise = alphas.view(-1, 1, 1, 1).sqrt(), (1 - alphas).view(-1, 1, 1, 1).sqrt()
+        prediction_type = self.noise_scheduler.config.prediction_type
+        if prediction_type == 'epsilon':
+            denoised = (noisy_rirs.float() - noise * model_output.float()) / signal
+        elif prediction_type == 'v_prediction':
+            denoised = signal * noisy_rirs.float() - noise * model_output.float()
+        else:
+            raise ValueError(f"No clean-signal reconstruction for prediction_type '{prediction_type}'")
         predicted = self.domain_converter.model_to_waveform(denoised, rt60=batch.get('rt60'))   # [batch, time]
         reference = batch['rir'].to(device).float()                                              # [batch, time]
 
@@ -294,29 +346,50 @@ class DiffusionTrainer():
         weight = self._timestep_weight(alphas, self.edc_loss['min_snr_gamma'], self.edc_loss['snr_power'], keep)
         return (weight * error[keep]).sum() / weight.sum()
 
-    def _noise_loss(self, noise_pred, noise, batch):
-        """Error between the predicted and the added noise, optionally weighted by a per-sample
-        RIR decay mask."""
+    def _noise_loss(self, model_output, noise, batch, x0, timesteps):
+        """Error between the UNet's output and its target, optionally weighted by a per-sample RIR decay mask.
+
+        The target is what the scheduler's prediction_type names: the added noise under 'epsilon', the velocity
+        under 'v_prediction':
+
+            v = sqrt(a_t) * noise - sqrt(1 - a_t) * x0
+
+        Args:
+            model_output: The UNet's estimate [B, C, H, W]
+            noise:        The noise that was added, same shape
+            batch:        The collated batch, supplying 'rt60' for rt60_binary
+            x0:           The clean model signal the noise was added to, same shape
+            timesteps:    Diffusion timestep per sample [B]
+        """
+        prediction_type = self.noise_scheduler.config.prediction_type
+        if prediction_type == 'epsilon':
+            target = noise
+        elif prediction_type == 'v_prediction':
+            target = self.noise_scheduler.get_velocity(x0, noise, timesteps)
+        else:
+            raise ValueError(f"No training target for prediction_type '{prediction_type}'")
+
         if self.loss_weighting is None or self.loss_weighting['method'] == 'none':
-            return F.mse_loss(noise_pred, noise)
+            return F.mse_loss(model_output, target)
 
         if self.loss_weighting['method'] == 'rt60_binary':
-            rt60 = batch['rt60'].to(noise.device)                          # [B]
+            rt60 = batch['rt60'].to(target.device)                         # [B]
             alpha = abs(self.loss_weighting['db_threshold']) / 60.0
-            T = noise.shape[-1]                                            # positions on the last axis
+            T = target.shape[-1]                                           # positions on the last axis
             # Positions per second along the last axis: samples on waveform, STFT frames on spectrogram
             rate = self.domain_converter.positions_per_second
-            t = torch.arange(T, device=noise.device) / rate               # [T] seconds
+            t = torch.arange(T, device=target.device) / rate              # [T] seconds
             cutoff = (rt60 * alpha).clamp(max=T / rate)                   # [B]
             mask = (t.unsqueeze(0) < cutoff.unsqueeze(1)).float()         # [B, T]
             mask = mask[:, None, None, :]                                  # [B, 1, 1, T] broadcast over C, F
-            sq_err = (noise_pred - noise) ** 2
+            sq_err = (model_output - target) ** 2
             return (mask * sq_err).sum() / mask.expand_as(sq_err).sum()
 
         raise ValueError(f"Unknown loss_weighting method: '{self.loss_weighting['method']}'")
 
-    def _forward_step(self, batch, training=True, scaler=None):
-        """Common forward step for training and evaluation.
+    def _forward_step(self, batch, training=True, generator=None):
+        """Common forward step for training and evaluation. Noise and timesteps come from generator when given, from the
+        global random state otherwise.
 
         batch is a dict produced by scale_collate_fn with keys:
             'rir'         — [B, T] natural waveform
@@ -329,7 +402,7 @@ class DiffusionTrainer():
         """
         # ---- prepare the diffusion input ----
         rir = self.domain_converter.waveform_to_model(batch['rir'].to(self.device),
-                                                      rt60=batch.get('rt60'))  # [B, 1, 1, T] or [B, 2, F, T]
+                                                      rt60=batch.get('rt60'))  # [B, 1, 1, T], [B, 2, F, T] or [B, C, 1, T′]
 
         # ---- build scalar conditioning ----
         condition = build_condition_tensor(batch, self.device, self.src_trgt_dist_cond)
@@ -337,9 +410,9 @@ class DiffusionTrainer():
         # ---- optional images ----
         images = batch['images'].to(self.device) if 'images' in batch else None
 
-        noise     = torch.randn_like(rir).to(self.device)
+        noise     = torch.randn(rir.shape, generator=generator, device=rir.device, dtype=rir.dtype)
         timesteps = torch.randint(0, self.noise_scheduler.num_train_timesteps,
-                                  (rir.shape[0],), device=self.device).long()
+                                  (rir.shape[0],), generator=generator, device=self.device).long()
 
         noisy_rirs = self.noise_scheduler.add_noise(rir, noise, timesteps)
 
@@ -349,23 +422,40 @@ class DiffusionTrainer():
         # ---- forward + loss ----
         if self.use_amp:
             with autocast("cuda"):
-                noise_pred = self.model(noisy_rirs, timesteps, condition, images=images)["sample"]
-                loss = self._compute_loss(noise_pred, noise, batch, noisy_rirs, timesteps)
-            if training:
-                scaler.scale(loss).backward()
-                scaler.step(self.optimizer)
-                scaler.update()
+                model_output = self.model(noisy_rirs, timesteps, condition, images=images)["sample"]
+                loss = self._compute_loss(model_output, noise, batch, noisy_rirs, timesteps, rir)
         else:
-            noise_pred = self.model(noisy_rirs, timesteps, condition, images=images)["sample"]
-            loss = self._compute_loss(noise_pred, noise, batch, noisy_rirs, timesteps)
-            if training:
-                loss.backward()
-                self.optimizer.step()
+            model_output = self.model(noisy_rirs, timesteps, condition, images=images)["sample"]
+            loss = self._compute_loss(model_output, noise, batch, noisy_rirs, timesteps, rir)
+        if training:
+            self._optimizer_step(loss)
 
         loss_value      = self.accelerator.gather_for_metrics(loss.detach()).mean().item()
         norm_loss_value = self.calculate_norm_loss(noisy_rirs, loss).mean().item()
 
         return loss_value, norm_loss_value
+
+    def _optimizer_step(self, loss):
+        """Backward pass and one optimizer step: gradients unscaled and clipped to grad_clip's total norm when set, then
+        the warmup schedule and the EMA advance by one step."""
+        if self.scaler is not None:
+            self.scaler.scale(loss).backward()
+            if self.grad_clip is not None:
+                self.scaler.unscale_(self.optimizer)
+                torch.nn.utils.clip_grad_norm_(self.trainable_params, self.grad_clip)
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+        else:
+            loss.backward()
+            if self.grad_clip is not None:
+                torch.nn.utils.clip_grad_norm_(self.trainable_params, self.grad_clip)
+            self.optimizer.step()
+
+        self.step += 1
+        if self.lr_scheduler is not None:
+            self.lr_scheduler.step()
+        if self.ema is not None:
+            self.ema.step(self.trainable_params)
 
     def calculate_norm_loss(self, noisy_rirs, loss):
         """
@@ -430,18 +520,26 @@ class DiffusionTrainer():
         # Check for best model 
         if avg_eval_loss is not None and avg_eval_loss < best_loss:
             # Save the new best model
-            best_loss = avg_eval_loss     
+            best_loss = avg_eval_loss
             model_unwrapped = self.accelerator.unwrap_model(self.model)
+            with self._ema_weights():
+                state_dict = cpu_copy(model_unwrapped.state_dict())   # the EMA weights when the run keeps an EMA
             best_model_dict = {
                 'epoch': epoch + 1,
                 'use_cond_encoder': model_unwrapped.use_cond_encoder,
                 'model_nParams': model_unwrapped.count_parameters(),
                 'model_config': model_unwrapped.config,
-                'state_dict': cpu_copy(model_unwrapped.state_dict()),
+                'state_dict': state_dict,                             # what inference loads
                 'optimizer': cpu_copy(self.optimizer.state_dict()),
+                'scaler': cpu_copy(self.scaler.state_dict()) if self.scaler is not None else None,
+                'step': self.step,
                 'losses_per_epoch': losses_per_epoch   # live: the saved file carries the history up to the last epoch
             }
-            
+            if self.ema is not None:   # the trainable weights alone; the frozen ones are in state_dict
+                trainable = {name for name, p in model_unwrapped.named_parameters() if p.requires_grad}
+                best_model_dict['raw_state_dict'] = cpu_copy(
+                    {name: t for name, t in model_unwrapped.state_dict().items() if name in trainable})
+
         # Save best model every checkpoint_freq epochs
         if min(epoch, self.checkpoint_freq) > 0 and epoch % self.checkpoint_freq == 0:
             torch.save(best_model_dict, os.path.join(self.logdir, f'model_best.pth.tar'))
@@ -450,7 +548,7 @@ class DiffusionTrainer():
         total_elapsed_time = datetime.timedelta(seconds=int(time.time() - train_start_time))
         eval_loss_str = f"{avg_eval_loss:.4f}" if avg_eval_loss is not None else "N/A"
         logging.info(f"[Epoch {epoch+1}] Elapsed: {str(total_elapsed_time)}\n"
-                    f"         Train Loss: {avg_train_loss:.4f} | Eval Loss: {eval_loss_str} | LR: {lr:.6f}")
+                    f"         Train Loss: {avg_train_loss:.4f} | Eval Loss: {eval_loss_str} | LR: {lr:.2e}")
 
         return best_loss, best_model_dict, losses_per_epoch
 

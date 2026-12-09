@@ -1,0 +1,65 @@
+{
+  "_section_signal": "RIR Representation",
+  "rir_domain": "latent",
+  "rir_gain": null,
+
+  "_section_latent": "Latent: the VAE sets in_channels, out_channels and sample_size; its vae_config.json supplies the statistics",
+  "autoencoder": "vae_Dec03_15-27-03_dsief06",
+  "latent_min_std": 0.1,
+
+  "_section_unet": "UNet Architecture",
+  "block_out_channels": [128, 256, 256, 256],
+  "layers_per_block": 2,
+  "use_cross_attention": [true, true, true, true],
+  "attention_head_dim": [2, 4, 4, 4],
+  "norm_num_groups": null,
+  "use_mid_block": true,
+  "unet_dropout": 0.1,
+
+  "_section_schedule": "Noise Schedule and Training Target",
+  "beta_schedule": "squaredcos_cap_v2",
+  "prediction_type": "v_prediction",
+
+  "_section_scalar_cond": "Scalar Conditioning MLP",
+  "use_cond_encoder": true,
+  "encoder_hidden_dims": [64, 128],
+  "src_trgt_dist_cond": true,
+
+  "_section_pos_encoder": "Fourier Positional Encoder (applied before condition MLP)",
+  "pos_encoder_cfg": {
+    "enable": true,
+    "encode_mode": "full",
+    "n_freqs": 6,
+    "log_scale": true,
+    "include_raw": true,
+    "max_freq_log2": 4.0,
+    "input_norm": [15, 15, 5, 15, 15, 5, 15, 15, 5, 3.0, 15]
+  },
+
+  "_section_image_cond": "Image Conditioning",
+  "image_fusion": "cross_attn",
+  "fusion_enable": true,
+  "image_encoder_config": {
+    "model_variant": "large",
+    "feature_mode": "pyramid",
+    "last_n": 4,
+    "layer_combination": "fuse",
+    "spatial_pool_factor": null,
+    "image_size": [224, 294]
+  },
+
+  "_section_guidance": "Classifier-Free Guidance",
+  "guidance_enabled": true,
+  "guidance_dropout_prob": 0.1,
+
+  "_section_loss": "Loss Weighting (training only; standard MSE if: key omitted, set to null, or method='none')",
+  "loss_weighting": null,
+
+  "_section_c50_loss": "Clarity Loss Term (training only; not implemented in latent mode)",
+  "c50_loss": null,
+
+  "_section_edc_loss": "Energy Decay Curve Loss Term (training only; not implemented in latent mode)",
+  "edc_loss": null,
+
+  "_Note": "Every top-level key starting with '_' is documentation and is dropped at load. Field-by-field notes live in model_config_TEMPLATE.json."
+}

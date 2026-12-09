@@ -2,7 +2,8 @@
 VAE run settings and lifecycle: the resolved configuration a run records in `vae_config.json`, the checks every
 configuration passes before a network is built from it, the precision check every VAE entry point relies on, the run
 directories (`outputs/vae/not_completed/<id>/` while training, `outputs/vae/<id>/` once completed), a new run continuing a
-completed one from the state before its decay (--extend), the two content hashes, and loading a completed VAE.
+completed one from the state before its decay (--extend), the two content hashes, and loading a completed VAE, from its
+own run directory or from a diffusion run's copy.
 
 Holds no defaults: resolve_config receives them (config/vae_model.json and TRAINING_DEFAULTS in run_train_vae.py) with the
 swept settings (FLAGS), and loading reads only the run's own vae_config.json. Values derived from the settings are computed,
@@ -438,27 +439,33 @@ def content_hashes(state_dict: dict, cfg: dict) -> dict:
     return out
 
 
-def load_vae(vae_id: str, device='cpu') -> tuple:
+def load_vae(vae_id: str, device='cpu', run_dir=None) -> tuple:
     """
-    A completed VAE by ID, from `outputs/vae/<id>/` only, its weights checked against both recorded hashes.
+    A completed VAE by ID, its weights checked against both recorded hashes.
 
     Args:
-        vae_id: the run's ID
-        device: where the model goes
+        vae_id:  the run's ID
+        device:  where the model goes
+        run_dir: a diffusion run holding its own copy, `<run_dir>/configs/vae_config.json` and `<run_dir>/<id>.pt`; None
+                 loads `outputs/vae/<id>/vae_config.json` and `model.pt`
     Returns:
         (model in eval mode, its configuration)
     """
-    run_dir = VAE_ROOT / vae_id
-    if not run_dir.is_dir():
-        pending = VAE_ROOT / 'not_completed' / vae_id
-        if pending.is_dir():
-            raise FileNotFoundError(f'VAE {vae_id} has not completed: it is in {pending} (still training, or stopped)')
-        raise FileNotFoundError(f'no VAE {vae_id} in {VAE_ROOT}')
-    cfg = read_config(run_dir)
+    if run_dir is None:
+        config_path, weights_path = VAE_ROOT / vae_id / 'vae_config.json', VAE_ROOT / vae_id / 'model.pt'
+    else:
+        config_path, weights_path = Path(run_dir) / 'configs' / 'vae_config.json', Path(run_dir) / f'{vae_id}.pt'
+    for path in (config_path, weights_path):
+        if not path.is_file():
+            raise FileNotFoundError(f'VAE {vae_id}: {path} does not exist')
+
+    cfg = read_config(config_path.parent)
+    if cfg['identity']['id'] != vae_id:
+        raise ValueError(f'{config_path} belongs to VAE {cfg["identity"]["id"]}, not {vae_id}')
     model = build_vae(cfg)
-    model.load_state_dict(torch.load(run_dir / 'model.pt', map_location='cpu', weights_only=True))
+    model.load_state_dict(torch.load(weights_path, map_location='cpu', weights_only=True))
     for name, value in content_hashes(model.state_dict(), cfg).items():
         if value != cfg['identity'][name]:
-            raise ValueError(f'VAE {vae_id}: {name} of model.pt and vae_config.json is {value}, '
-                             f'vae_config.json records {cfg["identity"][name]}')
+            raise ValueError(f'VAE {vae_id}: {name} of {weights_path} and {config_path} is {value}, '
+                             f'{config_path.name} records {cfg["identity"][name]}')
     return model.to(device).eval(), cfg
