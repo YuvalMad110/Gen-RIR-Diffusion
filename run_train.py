@@ -5,6 +5,7 @@ import shutil
 import logging
 import argparse
 from datetime import datetime
+from pathlib import Path
 from accelerate import Accelerator
 import torch
 from torch.utils.data import DataLoader, Subset
@@ -25,6 +26,7 @@ from utils.domain_conversion import DomainConverter, check_vae_signal
 from vae.vae_handler import VAE_ROOT, check_precision, load_vae
 
 _DEFAULT_CFG     = 'model_config_VisualCond_MP3D.json'
+OUTPUTS          = Path(__file__).resolve().parent / 'outputs'
 
 """
 # Replica — the scene dataset has to be named, since matterport3d is the default:
@@ -38,6 +40,9 @@ CUDA_VISIBLE_DEVICES=1 python3 ./Projects/Gen-RIR-Diffusion/run_train.py \
 CUDA_VISIBLE_DEVICES=1 python3 ./Projects/Gen-RIR-Diffusion/run_train.py \
     --batch-size 58 --nSamples 5800 --epochs 1 --post-train-eval false \
     --scene-dataset matterport3d --model-config model_config_VisualCond_MP3D.json
+
+# A new run continuing a saved one from its best epoch to 100 epochs, with all of its settings:
+CUDA_VISIBLE_DEVICES=0 python3 ./Projects/Gen-RIR-Diffusion/run_train.py --extend Dec08_00-26-21_dsief08 --epochs 100
 """
 
 
@@ -71,7 +76,9 @@ def parse_args():
 
     # Training configuration
     parser.add_argument('--batch-size', type=int, default=72)
-    parser.add_argument('--epochs', type=int, default=70)
+    parser.add_argument('--epochs', type=int, default=100, help='Total epochs; with --extend, the new run\'s total (parent\'s best epoch included)')
+    parser.add_argument('--extend', type=str, default=None, help='Run ID to continue from its best epoch as a new run with all '
+                        'its settings; only --epochs, --workers and --post-train-eval are read from the command line')
     parser.add_argument('--lr', type=float, default=3e-4)
     parser.add_argument('--workers', type=int, default=10)
     parser.add_argument('--device', type=str, default='cuda' if torch.cuda.is_available() else 'cpu')
@@ -298,8 +305,9 @@ def resolve_edc_loss(edc_loss):
 
 
 # ---------- Autoencoder of a latent run ----------
-def load_autoencoder(vae_id, sr, n_samples, device) -> tuple:
-    """A latent run's VAE from outputs/vae/<vae_id>/, frozen on device, after checking the process runs in TF32.
+def load_autoencoder(vae_id, sr, n_samples, device, run_dir=None) -> tuple:
+    """A latent run's VAE, frozen on device, after checking the process runs in TF32: from outputs/vae/<vae_id>/, or
+    from the copy a diffusion run holds when run_dir is given (an extension's parent).
 
     Raises unless the VAE was trained at sample rate sr on RIRs of n_samples samples.
 
@@ -307,9 +315,95 @@ def load_autoencoder(vae_id, sr, n_samples, device) -> tuple:
         (VAE in eval mode with requires_grad off, its vae_config)
     """
     check_precision('tf32')
-    vae, vae_config = load_vae(vae_id, device=device)
+    vae, vae_config = load_vae(vae_id, device=device, run_dir=run_dir)
     check_vae_signal(vae_config, sr, n_samples)
     return vae.requires_grad_(False), vae_config
+
+
+# =============================================================================
+# Extension: a new run continuing a saved one from its best epoch
+# =============================================================================
+
+# Read from the command line in an extension; every other setting is the parent's
+EXTENSION_ARGS = ('epochs', 'workers', 'post_train_eval')
+
+
+def find_parent_run(run_id) -> Path:
+    """The folder of run_id in outputs/not_completed/ or outputs/finished/; raises unless it is in exactly one."""
+    found = [OUTPUTS / sub / run_id for sub in ('not_completed', 'finished') if (OUTPUTS / sub / run_id).is_dir()]
+    if not found:
+        raise FileNotFoundError(f'run {run_id} is in neither {OUTPUTS / "not_completed"} nor {OUTPUTS / "finished"}')
+    if len(found) > 1:
+        raise ValueError(f'run {run_id} is ambiguous: both {found[0]} and {found[1]} exist')
+    return found[0]
+
+
+def extension_args(args, parent_dir: Path, parent_run_config: dict) -> argparse.Namespace:
+    """The settings of a run extending parent_dir: the parent's recorded args with EXTENSION_ARGS from the command line,
+    `extend` naming the parent, and the model and room-overview configs read from the parent's own copies in configs/."""
+    extension = argparse.Namespace(**parent_run_config['args'])
+    for name in EXTENSION_ARGS:
+        setattr(extension, name, getattr(args, name))
+    extension.extend = args.extend
+    extension.model_config = str(parent_dir / 'configs' / 'model_config_original.json')
+    if extension.room_overview_config is not None:
+        extension.room_overview_config = str(parent_dir / 'configs' / 'room_overview_config.json')
+    return extension
+
+
+def load_parent_checkpoint(parent_dir: Path, epochs: int, ema: bool) -> dict:
+    """
+    The parent's model_best.pth.tar on the CPU, its history cut at its best epoch.
+
+    Raises unless it carries every state an exact continuation needs (`step`, `scaler` and, with an EMA,
+    `raw_state_dict`), its best epoch holds the lowest validation loss of its history up to it, and epochs lies beyond it.
+
+    Args:
+        parent_dir: the parent's run folder
+        epochs:     the new run's total
+        ema:        whether the parent kept an EMA of its weights
+    """
+    path = parent_dir / 'model_best.pth.tar'
+    checkpoint = torch.load(path, map_location='cpu', weights_only=False)
+
+    # ---------- Every state the continuation restores ----------
+    missing = [key for key in ('step', 'scaler', *(('raw_state_dict',) if ema else ())) if key not in checkpoint]
+    if missing:
+        raise ValueError(f'{path} lacks {", ".join(missing)}: it predates the checkpoints that keep every training state, '
+                         f'and cannot be continued exactly')
+
+    # ---------- Its best epoch agrees with its history ----------
+    epoch, eval_loss = checkpoint['epoch'], checkpoint['losses_per_epoch']['eval_loss']
+    if len(eval_loss) < epoch or eval_loss[epoch - 1] != min(loss for loss in eval_loss[:epoch] if loss is not None):
+        raise ValueError(f'{path} names epoch {epoch} as its best, but its validation history ({len(eval_loss)} epochs) '
+                         f'does not hold its lowest loss there')
+    if epochs <= epoch:
+        raise ValueError(f'--epochs {epochs} does not go beyond the parent\'s best epoch {epoch}')
+
+    checkpoint['losses_per_epoch'] = {key: values[:epoch] for key, values in checkpoint['losses_per_epoch'].items()}
+    return checkpoint
+
+
+def check_extension_record(run_dir, parent_run_config: dict) -> None:
+    """Raise, deleting the new run folder, unless the run_config.json just written matches the parent's in split, model
+    config, image-encoder config and VAE: today's code and input files rebuilt what the parent trained on."""
+    with open(os.path.join(run_dir, 'run_config.json')) as f:
+        record = json.load(f)
+    differ = [key for key in ('split_id', 'model_config', 'image_encoder_config', 'autoencoder')
+              if record[key] != parent_run_config[key]]
+    if differ:
+        shutil.rmtree(run_dir)
+        raise ValueError(f'the rebuilt {", ".join(differ)} differ from the parent\'s; the run would not continue it')
+
+
+def copy_parent_record(run_dir, parent_dir: Path) -> None:
+    """Copy the parent's logs (*train.log) into the run folder and its run records (run_config.json and the
+    parent_*run_config.json it holds) into configs/, each name prefixed parent_, so a chain of extensions keeps every
+    ancestor's."""
+    for log in sorted(parent_dir.glob('*train.log')):
+        shutil.copyfile(log, os.path.join(run_dir, f'parent_{log.name}'))
+    for record in [parent_dir / 'run_config.json', *sorted((parent_dir / 'configs').glob('*run_config.json'))]:
+        shutil.copyfile(record, os.path.join(run_dir, 'configs', f'parent_{record.name}'))
 
 
 # =============================================================================
@@ -408,11 +502,13 @@ def create_run_dir(accelerator) -> str:
     return run_dir
 
 
-def write_run_record(run_dir, args, model, ie_config, git_hash, datasets, started_at, vae_config=None) -> None:
+def write_run_record(run_dir, args, model, ie_config, git_hash, datasets, started_at, vae_config=None,
+                     parent_dir=None) -> None:
     """Write what defines the run, before training starts: run_config.json, the split identities and configs/.
 
     A latent run (vae_config given) also records its VAE's id and sha256 in run_config.json and copies the VAE into the
-    run, configs/vae_config.json and <run>/<VAE ID>.pt, the copy inference loads.
+    run, configs/vae_config.json and <run>/<VAE ID>.pt, the copy inference loads: from outputs/vae/<VAE ID>/, or from
+    the parent's own copy in an extension (parent_dir given).
     """
     train_dataset, _, test_dataset = datasets
     identity = vae_config['identity'] if vae_config is not None else None
@@ -429,9 +525,12 @@ def write_run_record(run_dir, args, model, ie_config, git_hash, datasets, starte
         shutil.copy(args.room_overview_config, os.path.join(configs_dir, 'room_overview_config.json'))
 
     if identity is not None:
-        vae_dir = VAE_ROOT / identity['id']
-        shutil.copy(vae_dir / 'vae_config.json', os.path.join(configs_dir, 'vae_config.json'))
-        shutil.copy(vae_dir / 'model.pt', os.path.join(run_dir, f"{identity['id']}.pt"))
+        if parent_dir is None:
+            config_src, weights_src = VAE_ROOT / identity['id'] / 'vae_config.json', VAE_ROOT / identity['id'] / 'model.pt'
+        else:
+            config_src, weights_src = parent_dir / 'configs' / 'vae_config.json', parent_dir / f"{identity['id']}.pt"
+        shutil.copy(config_src, os.path.join(configs_dir, 'vae_config.json'))
+        shutil.copy(weights_src, os.path.join(run_dir, f"{identity['id']}.pt"))
 
 
 def build_domain_converter(run_dir, model, autoencoder=None) -> DomainConverter:
@@ -517,6 +616,15 @@ def main():
     args = parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+    # ---------- Extension: the parent's settings and its best epoch's state ----------
+    parent_dir = parent_run_config = parent_checkpoint = None
+    if args.extend:
+        parent_dir = find_parent_run(args.extend)
+        with open(parent_dir / 'run_config.json') as f:
+            parent_run_config = json.load(f)
+        args = extension_args(args, parent_dir, parent_run_config)
+        parent_checkpoint = load_parent_checkpoint(parent_dir, args.epochs, ema=args.ema_decay is not None)
+
     git_hash = get_git_hash()
 
     # ---------- debug mode ----------
@@ -538,7 +646,8 @@ def main():
     if rir_domain == 'latent':
         # No decay scaling and no STFT in latent mode; recorded as None in run_config.json
         args.scale_rir = args.scale_exponent = args.n_fft = args.hop_length = None
-        autoencoder = load_autoencoder(vae_id, args.sr_target, int(args.sr_target * args.sample_max_sec), device)
+        autoencoder = load_autoencoder(vae_id, args.sr_target, int(args.sr_target * args.sample_max_sec), device,
+                                       run_dir=parent_dir)
         latent = autoencoder[1]['latent']
         model_config.update(in_channels=latent['C'], out_channels=latent['C'])
         sample_size = torch.Size([1, latent['T_prime']])
@@ -614,7 +723,10 @@ def main():
     run_dir = create_run_dir(accelerator)
     if accelerator.is_main_process:
         write_run_record(run_dir, args, model, ie_config, git_hash, (train_dataset, eval_dataset, test_dataset), started_at,
-                         vae_config=autoencoder[1] if autoencoder else None)
+                         vae_config=autoencoder[1] if autoencoder else None, parent_dir=parent_dir)
+        if parent_dir is not None:
+            check_extension_record(run_dir, parent_run_config)
+            copy_parent_record(run_dir, parent_dir)
     accelerator.wait_for_everyone()
     domain_converter = build_domain_converter(run_dir, model, autoencoder)
 
@@ -643,6 +755,11 @@ def main():
         fixed_val_draws=args.fixed_val_draws,
         random_seed=args.random_seed,
     )
+    if parent_checkpoint is not None:
+        trainer.restore(parent_checkpoint)
+        msg = f"Extending {args.extend} from its epoch {parent_checkpoint['epoch']}, step {parent_checkpoint['step']}"
+        logging.info(msg)
+        print(f'\n---------- {msg} ----------\n')
 
     # ---------- Train ----------
     print("\n---------- Starting training... ----------\n")

@@ -92,6 +92,13 @@ class DiffusionTrainer():
         self.ema = EMAModel(self.trainable_params, decay=ema_decay, use_ema_warmup=False) if ema_decay else None
         self.scaler = None
 
+        # -------- Starting state: a new run's, or a saved run's best epoch (restore) --------
+        self.start_epoch = 0
+        self.losses_per_epoch = {'train_loss': [], 'train_norm_loss': [], 'eval_loss': [], 'eval_norm_loss': []}
+        self.best_loss = float('inf')
+        self.best_model_dict = None
+        self.scaler_state = None                            # loaded into the scaler train creates
+
 
     def train(self, train_dataloader: DataLoader, eval_dataloader: DataLoader = None):
         """
@@ -100,11 +107,13 @@ class DiffusionTrainer():
         # ============= train setup =============
         self.model.train()
         self.scaler = GradScaler() if self.use_amp else None
-        losses_per_epoch = {'train_loss': [], 'train_norm_loss': [], 'eval_loss': [], 'eval_norm_loss': []}
+        if self.scaler_state is not None:
+            self.scaler.load_state_dict(self.scaler_state)
+        losses_per_epoch = self.losses_per_epoch
         cur_epoch_losses = {'train_loss': 0, 'train_norm_loss': 0,'eval_loss': 0,'eval_norm_loss': 0}
-        best_loss = float('inf')
+        best_loss = self.best_loss
         train_start_time = time.time()
-        best_model_dict = None
+        best_model_dict = self.best_model_dict
         self.train_dataloader_len = len(train_dataloader)
         self.eval_dataloader_len = len(eval_dataloader)
 
@@ -116,7 +125,7 @@ class DiffusionTrainer():
             self._log_run_header(train_dataloader, eval_dataloader)
 
         # ============= Start Epoch loop =============
-        for epoch in range(self.epochs):
+        for epoch in range(self.start_epoch, self.epochs):
             # Advance EpochSubsetSampler seed so each epoch draws a different random subset
             if hasattr(train_dataloader.sampler, 'set_epoch'):
                 train_dataloader.sampler.set_epoch(epoch)
@@ -151,6 +160,50 @@ class DiffusionTrainer():
                          f"Best model at epoch {best_model_dict['epoch']}, eval loss {best_loss:.4f}\n###########")
             logging.info(final_msg)
             print(final_msg)
+
+    def restore(self, checkpoint):
+        """
+        Continue a saved run from its best epoch as if it had never stopped: the raw weights into the model, the EMA's
+        weights and step counter, the optimizer, the warmup's position, the gradient scaler, the epoch counter, the history
+        and the best so far, whose checkpoint is the saved one until an epoch beats it. Called before train.
+
+        Args:
+            checkpoint: the saved run's model_best.pth.tar, its history cut at its best epoch (run_train.load_parent_checkpoint)
+        """
+        model, step = self.model, checkpoint['step']
+        if (checkpoint['scaler'] is None) == self.use_amp:
+            raise ValueError(f"the checkpoint {'lacks' if self.use_amp else 'holds'} a gradient scaler state, and this run "
+                             f"{'uses' if self.use_amp else 'does not use'} mixed precision")
+
+        # ---------- Weights: the raw ones trained on, the frozen ones from state_dict; the EMA from state_dict ----------
+        model.load_state_dict({**checkpoint['state_dict'], **checkpoint.get('raw_state_dict', {})})
+        if self.ema is not None:
+            names  = {id(p): name for name, p in model.named_parameters()}
+            shadow = [checkpoint['state_dict'][names[id(p)]].to(p.device, p.dtype) for p in self.trainable_params]
+            self.ema.load_state_dict({'optimization_step': step, 'shadow_params': shadow})
+
+        # ---------- Optimizer, step count, warmup position ----------
+        self.optimizer.load_state_dict(checkpoint['optimizer'])
+        self._check_optimizer_state()
+        self.step = step
+        if self.lr_scheduler is not None:
+            self.lr_scheduler.last_epoch = step             # stepped once per optimizer step
+
+        # ---------- Epochs, history, best so far, scaler ----------
+        self.start_epoch      = checkpoint['epoch']
+        self.losses_per_epoch = checkpoint['losses_per_epoch']
+        self.best_loss        = self.losses_per_epoch['eval_loss'][-1]
+        self.best_model_dict  = checkpoint                  # its losses_per_epoch is the live history above
+        self.scaler_state     = checkpoint['scaler']
+
+    def _check_optimizer_state(self):
+        """Raise unless every loaded optimizer state tensor has its parameter's shape; the load itself maps the states
+        to the parameters by position and checks only their count."""
+        for i, p in enumerate(self.trainable_params):
+            for key, value in self.optimizer.state[p].items():
+                if torch.is_tensor(value) and value.ndim and value.shape != p.shape:
+                    raise ValueError(f'optimizer state {key} of parameter {i} has shape {tuple(value.shape)}, '
+                                     f'the parameter {tuple(p.shape)}')
 
     def _log_run_header(self, train_dataloader, eval_dataloader):
         _P = "          "
