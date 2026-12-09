@@ -45,7 +45,7 @@ REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from run_train import resolve_edc_loss
+from utils.run_train_utils import resolve_edc_loss
 from RIRDiffusionModel import build_noise_scheduler
 from trainer import DiffusionTrainer
 from utils.dataset_utils import build_condition_tensor

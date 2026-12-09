@@ -168,7 +168,7 @@ class DiffusionTrainer():
         and the best so far, whose checkpoint is the saved one until an epoch beats it. Called before train.
 
         Args:
-            checkpoint: the saved run's model_best.pth.tar, its history cut at its best epoch (run_train.load_parent_checkpoint)
+            checkpoint: the saved run's model_best.pth.tar, its history cut at its best epoch (utils.run_train_utils.load_parent_checkpoint)
         """
         model, step = self.model, checkpoint['step']
         if (checkpoint['scaler'] is None) == self.use_amp:
