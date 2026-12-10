@@ -134,6 +134,9 @@ def parse_args():
     for name in ('min_rt60', 'max_scaled_peak', 'max_void_indoor', 'max_void_outdoor', 'max_room_void'):
         if getattr(args, name) == 'auto':
             setattr(args, name, d[name])
+    # No image type requested: the model is built without an image encoder
+    if args.rir_view_type == 'none' and args.room_overview_type == 'none':
+        args.image_root = None
 
     if args.scale_rir and not args.use_rt60_condition:
         parser.error('--scale-rir takes its decay rate from the stored rt60, so it requires --use-rt60-condition.')

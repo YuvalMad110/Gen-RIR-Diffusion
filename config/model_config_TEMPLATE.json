@@ -85,9 +85,11 @@
 
   "_section_image_cond": "Image Conditioning",
   "fusion_enable": true,
-  "_fusion_enable": "false trains on the scalar conditions alone, leaving the image encoder unused.",
+  "_fusion_enable": ["true: image information is added to the scalar token before the UNet. false: the scalar token is left as it is.",
+                     "The image tokens are unchanged either way."],
   "image_fusion": "cross_attn",
-  "_image_fusion": "How image tokens reach the UNet. 'cross_attn' attends to them at every level that carries attention.",
+  "_image_fusion": ["How the fusion is done. 'cross_attn': the scalar token attends to the image tokens, and the result is added to it.",
+                    "'concat': no fusion, the same as fusion_enable false."],
   "image_encoder_config": {
     "model_variant": "large",
     "feature_mode": "pyramid",
